@@ -122,6 +122,7 @@ export function createCommands(native, storage = globalThis.localStorage) {
     if (lan.handles(command)) return lan.invoke(command, a, guard)
     switch(command) {
       case 'cloud_targets': return cloud.manage(a.request)
+      case 'copy_lan_text': return native('copyText',{text:a.text})
       case 'bt_tasks': return downloads(a)
       case 'update_info': return updates.info()
       case 'check_update': return updates.check(a.actions)

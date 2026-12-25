@@ -1,8 +1,8 @@
 import { invoke } from "./diagnostics";
 
 export async function copyLanText(text: string) {
-  if ("__TAURI_INTERNALS__" in window &&
-      (document.documentElement.classList.contains("tv") || /Android/i.test(navigator.userAgent))) {
+  if (String(import.meta.env.HARMONY) === "true" || ("__TAURI_INTERNALS__" in window &&
+      (document.documentElement.classList.contains("tv") || /Android/i.test(navigator.userAgent)))) {
     try {
       await invoke("copy_lan_text", { text });
       return;

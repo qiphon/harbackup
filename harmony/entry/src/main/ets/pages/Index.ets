@@ -1,3 +1,4 @@
+import { pasteboard } from '@kit.BasicServicesKit';
 import { Torrent } from './Torrent';
 import { TorrentFiles } from './TorrentFiles';
 import { cloudRequest, CloudArgs } from './Cloud';
@@ -228,6 +229,11 @@ class Bridge {
         if ((await fs.stat(paths[0])).size > 1048576) throw new Error('size');
         return fs.readText(paths[0]);
       }
+      case 'copyText': {
+        if (!a.text || utf8(a.text).length > 65536) throw new Error('text');
+        await pasteboard.getSystemPasteboard().setData(pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, a.text));
+        return true;
+      }
       case 'scanRoom': {
         const result = await scanBarcode.startScanForResult(this.context, {
           scanTypes: [scanCore.ScanType.QR_CODE], enableAlbum: true
@@ -312,6 +318,39 @@ struct Index {
     }
   }
 
+  // Only the packaged, top-level app may ask for capture, never an external page.
+  private requestCapture(handler: ScreenCaptureHandler): void {
+    if (this.pageUrl || !/^(resource|file):\/\/[^?#]*\/index\.html$/.test(this.controller.getUrl())) {
+      handler.deny();
+      return;
+    }
+    AlertDialog.show({
+      title: '共享整个屏幕？',
+      message: '已选的配对设备将看到屏幕上的内容，包括切换应用和通知。仅向可信设备投屏，可随时停止。',
+      primaryButton: { value: '取消', action: () => handler.deny() },
+      secondaryButton: { value: '允许本次投屏', action: () => {
+        if (this.pageUrl) handler.deny();
+        else handler.grant({ captureMode: WebCaptureMode.HOME_SCREEN });
+      } },
+      cancel: () => handler.deny()
+    });
+  }
+
+  private async scanAddress(): Promise<void> {
+    this.menu = false;
+    try {
+      const result = await scanBarcode.startScanForResult(getContext(this) as common.UIAbilityContext, {
+        scanTypes: [scanCore.ScanType.QR_CODE], enableAlbum: true
+      });
+      const url = result.originalValue.trim();
+      if (!/^https?:\/\/[^\s\\/@?#]+(?:[/?#][^\s\\]*)?$/i.test(url) || url.length > 8192) {
+        this.getUIContext().getPromptAction().showToast({ message: '请选择有效的 HTTP 或 HTTPS 网址二维码' });
+        return;
+      }
+      this.browser.loadUrl(url);
+    } catch { /* Cancelled or no active browser. */ }
+  }
+
   private selectWebFiles(event: OnShowFileSelectorEvent): boolean {
     const options = new picker.DocumentSelectOptions();
     options.maxSelectNumber = event.fileSelector.getMode() === FileSelectorMode.FileOpenMultipleMode ? 100 : 1;
@@ -357,6 +396,9 @@ struct Index {
         .width('100%').height('100%')
         .javaScriptAccess(true).domStorageAccess(true)
         .onShowFileSelector((event) => event ? this.selectWebFiles(event) : false)
+        .onScreenCaptureRequest((event) => {
+          if (event) this.requestCapture(event.handler);
+        })
         .visibility(this.pageUrl.length > 0 ? Visibility.Hidden : Visibility.Visible)
         .javaScriptProxy({ object: this.bridge, name: 'AutoBackup', methodList: ['call'], controller: this.controller })
         .onLoadIntercept((event) => {
@@ -401,6 +443,7 @@ struct Index {
             }))
           if (this.menu) {
             Column({ space: 10 }) {
+              Button('扫码打开网址').onClick(() => { this.scanAddress(); })
               Button('刷新').onClick(() => { this.menu = false; this.browser.refresh(); })
               Button('书签与下载').onClick(() => this.closePage(true))
               Button('关闭浏览器').onClick(() => this.closePage())

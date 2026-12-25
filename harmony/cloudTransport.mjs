@@ -1,3 +1,5 @@
+import { sha256 } from '@noble/hashes/sha2'
+import { hmac } from '@noble/hashes/hmac'
 const baidu = 'https://openapi.baidu.com/oauth/2.0/'
 const microsoft = 'https://login.microsoftonline.com/common/oauth2/v2.0/'
 const graph = 'https://graph.microsoft.com/v1.0/me/drive/root:/'
@@ -95,12 +97,11 @@ async function s3Headers(target, url) {
   const signed = 'host;x-amz-content-sha256;x-amz-date'
   const canonical = ['PUT', url.pathname, '', 'host:' + url.host,
     'x-amz-content-sha256:UNSIGNED-PAYLOAD', 'x-amz-date:' + awsDate, '', signed, 'UNSIGNED-PAYLOAD'].join('\n')
-  const hash = hex(await crypto.subtle.digest('SHA-256', bytes(canonical)))
+  const hash = hex(sha256(bytes(canonical)))
   const sign = ['AWS4-HMAC-SHA256', awsDate, scope.join('/'), hash].join('\n')
   let key = bytes('AWS4' + target.secret)
   for (const value of [...scope, sign]) {
-    const hmac = await crypto.subtle.importKey('raw', key, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign'])
-    key = await crypto.subtle.sign('HMAC', hmac, bytes(value))
+    key = hmac(sha256, key, bytes(value))
   }
   const authorization = 'AWS4-HMAC-SHA256 Credential=' + target.user + '/' + scope.join('/') +
     ', SignedHeaders=' + signed + ', Signature=' + hex(key)

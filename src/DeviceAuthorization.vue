@@ -20,7 +20,9 @@ async function copyCode() {
   copied.value = manual.value = false;
   let success = false;
   try {
-    await navigator.clipboard.writeText(props.code);
+    if (String(import.meta.env.HARMONY) === "true") {
+      await invoke("copy_lan_text", { text: props.code });
+    } else await navigator.clipboard.writeText(props.code);
     success = true;
   } catch {
     if (!active) return false;

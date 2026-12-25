@@ -1,3 +1,4 @@
+import { sha256 } from '@noble/hashes/sha2'
 const fileApi = 'https://pan.baidu.com/rest/2.0/xpan/file'
 const uploadApi = 'https://d.pcs.baidu.com/rest/2.0/pcs/superfile2'
 const form = fields => ({body:new URLSearchParams(fields).toString()})
@@ -6,9 +7,8 @@ const prefix = /^(.*\/autobackup-file-)([\da-f-]{36})(-.+)$/i
 // Only the opaque upload ID and generated UUID are persisted, in native private
 // storage. A fresh hash binds the resume key to account, name and every block.
 async function checkpointKey(token, path, size, hashes) {
-  if (!globalThis.crypto?.subtle) return ''
   const bytes = new TextEncoder().encode(JSON.stringify([token,path,size,hashes]))
-  const key = await crypto.subtle.digest('SHA-256',bytes)
+  const key = sha256(bytes)
   return Array.from(new Uint8Array(key), n => n.toString(16).padStart(2,'0')).join('')
 }
 

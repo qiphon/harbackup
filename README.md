@@ -2,6 +2,15 @@
 
 使用 DevEco Studio 打开 [harmony](harmony/README.md)。此仓库使用 AutoBackup 的 Vue 界面和独立的 HarmonyOS Stage 工程，原生访问由 ArkTS 提供。手机、平板最低 API 12。
 
+## 手机与平板功能
+
+- 手动备份、选定文件夹与照片的定时检查、断点续传、Wi-Fi 策略，支持多百度账号、OneDrive、WebDAV/AList 和 S3。
+- 网盘目录、图片缩略图与预览、音视频播放、下载、配置备份恢复和本地诊断。
+- 局域网发现与授权重连、聊天、剪贴板文字、互传和图片预览、浏览器互传、投屏、前台键鼠发送。
+- 内置无痕浏览器、分类书签、网页下载、BT v1 下载，以及 Release 和 Actions 更新包检查与校验。
+
+[构建步骤、测试用例与平台差异](harmony/README.md) 列出了文件授权、前后台切换、投屏和安装限制。
+
 ## 同步来源
 
 | 来源 | 提交 |
