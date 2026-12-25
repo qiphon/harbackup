@@ -5,9 +5,11 @@ import { invoke, record } from "./diagnostics";
 import { computed, onMounted, onUnmounted, ref, watch } from "vue";
 
 type Progress = { route?: string; active?: number; networkBytes?: number; reused?: number; phase?: string; downloaded?: number; message?: string };
-type Update = Progress & { name?: string; tag: string; build: string; size: number };
+type Update = Progress & { name?: string; tag: string; build: string; size: number; downloadOnly?: boolean };
 const update = ref<Update>();
 const macUpdate = computed(() => update.value?.name?.endsWith(".app.zip"));
+const archive = computed(() => update.value?.name?.endsWith(".zip"));
+const canCancel = ref(false);
 const downloading = ref(false);
 const message = ref("");
 const received = ref(0);
@@ -39,6 +41,7 @@ let polling: number | undefined;
 let session = 0;
 
 function stop() {
+  canCancel.value = false;
   session++;
   clearInterval(timer);
   downloading.value = false;
@@ -66,6 +69,12 @@ async function poll() {
     measure(status);
     reused.value = status.reused ?? 0;
     received.value = Math.max(0, Math.min(update.value.size, status.downloaded ?? 0));
+    if (update.value.downloadOnly) {
+      canCancel.value = status.phase === "running";
+      message.value = status.phase === "verifying" ? "正在校验 SHA-256…"
+        : status.phase === "saving" ? "请选择保存位置。" : "";
+      return;
+    }
     message.value = status.phase === "paused" ? "系统已暂停，等待网络恢复或重试…"
       : status.phase === "pending" ? "等待系统开始下载…" : "";
     if (status.phase === "ready" && !document.hidden) {
@@ -101,7 +110,7 @@ onUnmounted(() => {
 
 const props = defineProps<{ expanded?: boolean }>();
 const emit = defineEmits<{ close: [] }>();
-const info = ref<{ version: string; number?: string; supported: boolean; canReset?: boolean; actionsChannel?: boolean }>();
+const info = ref<{ version: string; number?: string; supported: boolean; canReset?: boolean; actionsChannel?: boolean; downloadOnly?: boolean }>();
 const checking = ref(false);
 const channelKey = "autobackup.update-channel";
 const savedChannel = localStorage.getItem(channelKey) ?? localStorage.getItem("autobackup.android.update-channel");
@@ -127,6 +136,16 @@ watch(() => props.expanded, async expanded => {
 async function resetUpdate() {
   if (resetting.value || finishing.value || checking.value) return;
   resetting.value = true;
+  if (update.value?.downloadOnly) {
+    try {
+      if (await invoke<boolean>("reset_update")) {
+        stop();
+        message.value = "已取消下载。";
+      }
+    } catch { message.value = "无法取消，请稍后重试。"; }
+    finally { resetting.value = false; }
+    return;
+  }
   stop();
   try {
     await invoke("reset_update");
@@ -188,16 +207,20 @@ async function install() {
   if (update.value?.phase) { await check(); return; }
   if (!update.value || downloading.value || checking.value) return;
   received.value = 0;
+  const current = session;
+  canCancel.value = !!update.value.downloadOnly;
   watchProgress();
   message.value = "";
   try {
     const result = await invoke<string>("install_update", { build: update.value.build });
+    if (current !== session) return;
     if (result === "queued") {
       background.value = true;
       return;
     }
     message.value = result;
   } catch (error) {
+    if (current !== session) return;
     message.value = String(error);
   }
   stop();
@@ -219,7 +242,10 @@ async function install() {
             <option value="release">Release（默认）</option>
             <option value="actions">Actions（最新构建）</option>
           </select>
-          <small>{{ channel === "actions"
+          <small v-if="info.downloadOnly">{{ channel === "actions"
+            ? "检查 harbackup 主分支的成功构建，通过 nightly.link 下载含未签名 HAP 的 ZIP。"
+            : "从 harbackup 的 GitHub Release 查找新版 HAP。" }} 下载后校验并保存，应用不会自动安装。</small>
+          <small v-else>{{ channel === "actions"
             ? "通过 nightly.link 下载当前分支的完整构建包，其他平台可能尚未通过测试。"
             : "从 GitHub Release 下载已发布的安装包。" }}</small>
         </template>
@@ -234,14 +260,16 @@ async function install() {
           <small v-if="active != null || rate">
             {{ rate >= 1048576 ? mb(rate) + ' MB/s' : Math.round(rate / 1024) + ' KB/s' }}
             · {{ active == null ? '系统下载' : active + ' 路并发' }}
-            <template v-if="!update.tag.startsWith('Actions #')">· 复用率 {{ (100 * reused / update.size).toFixed(1) }}%</template>
+            <template v-if="!update.downloadOnly && !update.tag.startsWith('Actions #')">· 复用率 {{ (100 * reused / update.size).toFixed(1) }}%</template>
           </small>
           <progress :value="received" :max="update.size" aria-label="升级包下载进度" />
           <small v-if="background">系统可在后台继续下载，返回应用后确认安装。</small>
         </section>
+        <p v-else-if="update.downloadOnly">{{ mb(update.size) }} MB · {{ archive ? "ZIP 内含未签名 HAP，需要解压并签名。" : "保存 HAP 前会校验 SHA-256。未签名的 HAP 需先签名。" }} 不会自动安装。</p>
         <p v-else>{{ mb(update.size) }} MB · {{ macUpdate ? "校验通过后将自动安装并重启 AutoBackup，请先保存工作。" : "下载并校验后将打开安装包。" }}</p>
       </template>
       <p role="status" style="overflow-wrap: anywhere" v-if="message && info?.supported !== false">{{ message }}</p>
+      <button v-if="canCancel && downloading" class="secondary" :disabled="resetting" @click="resetUpdate">取消下载</button>
       <button v-if="background || resetNeeded || resetting || (expanded && info?.canReset && checkFailed)"
         class="secondary" :disabled="checking || resetting || finishing" @click="resetUpdate">
         {{ resetting ? "正在重置…" : "重置升级" }}
@@ -249,7 +277,7 @@ async function install() {
       <div v-if="update && !downloading && !resetting">
         <button class="secondary" :disabled="downloading || checking" @click="later">稍后</button>
         <button class="primary" :disabled="downloading || checking" @click="install">
-          {{ update.phase ? "重新检查升级" : macUpdate ? "升级并重启" : "下载并升级" }}
+          {{ update.phase ? "重新检查升级" : update.downloadOnly ? (archive ? "下载 ZIP" : "下载 HAP") : macUpdate ? "升级并重启" : "下载并升级" }}
         </button>
       </div>
     </FeaturePanel>
@@ -262,3 +290,4 @@ async function install() {
 .update .download-progress div { justify-content: space-between; font-variant-numeric: tabular-nums; }
 progress { margin-block: 10px; }
 </style>
+

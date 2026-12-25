@@ -1,0 +1,91 @@
+const fileApi = 'https://pan.baidu.com/rest/2.0/xpan/file'
+const uploadApi = 'https://d.pcs.baidu.com/rest/2.0/pcs/superfile2'
+const form = fields => ({body:new URLSearchParams(fields).toString()})
+const prefix = /^(.*\/autobackup-file-)([\da-f-]{36})(-.+)$/i
+
+// Only the opaque upload ID and generated UUID are persisted, in native private
+// storage. A fresh hash binds the resume key to account, name and every block.
+async function checkpointKey(token, path, size, hashes) {
+  if (!globalThis.crypto?.subtle) return ''
+  const bytes = new TextEncoder().encode(JSON.stringify([token,path,size,hashes]))
+  const key = await crypto.subtle.digest('SHA-256',bytes)
+  return Array.from(new Uint8Array(key), n => n.toString(16).padStart(2,'0')).join('')
+}
+
+export function createUploader(native, json, getAccount, revision) {
+  const pending = new Set()
+  return async function upload(path, source, guard, token = getAccount().access_token) {
+    const rev = revision()
+    if (!token) throw '请先登录'
+    function current() {
+      if (revision() !== rev) throw '账号已切换'
+    }
+    async function send(api, args, opts) {
+      await guard?.()
+      current()
+      const value = await json(api, {...args,access_token:token}, opts)
+      current()
+      return value
+    }
+    await guard?.()
+    current()
+    const {size,hashes} = await native('hash',source)
+    const parts = path.match(prefix)
+    const logical = parts ? parts[1] + parts[3] : path
+    const id = source.text === undefined ? await checkpointKey(token,logical,size,hashes) : ''
+    current()
+    if (id && pending.has(id)) throw '该文件正在上传'
+    if (id) pending.add(id)
+    try {
+      let prior
+      if (id) {
+        try {
+          const record = JSON.parse(await native('uploadCheckpoint',{id}))
+          if (typeof record?.uploadid === 'string' && record.uploadid &&
+              (!parts || /^[\da-f-]{36}$/i.test(record.uuid))) prior = record
+        } catch { /* Missing or corrupt checkpoint, request a new session. */ }
+      }
+      if (prior && parts) path = parts[1] + prior.uuid + parts[3]
+      const fields = {path,size,isdir:0,rtype:0,block_list:JSON.stringify(hashes)}
+      const prepare = (extra={}) => send(fileApi,{method:'precreate'},form({...fields,autoinit:1,...extra}))
+      const save = async text => {
+        if (id) await native('uploadCheckpoint',{id,text}).catch(()=>{})
+      }
+      const verify = async result => {
+        if ((result.path != null && result.path !== path) ||
+            (result.size != null && Number(result.size) !== size)) throw '网盘文件校验失败'
+        await save('')
+        return path
+      }
+      let pre
+      try { pre = await prepare(prior ? {uploadid:prior.uploadid} : {}) }
+      catch (error) {
+        if (!prior || error !== '上传会话已过期') throw error
+        await save('')
+        pre = await prepare()
+      }
+      if (pre.return_type === 2 && !pre.uploadid) return verify(pre)
+      const {block_list:needed,uploadid} = pre
+      if (!uploadid || typeof uploadid !== 'string' || !Array.isArray(needed) ||
+          new Set(needed).size !== needed.length ||
+          needed.some(i => !Number.isInteger(i) || i < 0 || i >= hashes.length)) throw '预上传失败'
+      await save(JSON.stringify({uploadid,uuid:prior?.uuid ?? parts?.[2]}))
+
+      // Re-query precreate on every retry. The server decides what is missing.
+      // Drain all in-flight requests before reporting failure or reusing the ID.
+      for (let start=0; start<needed.length; start+=4) {
+        const results = await Promise.allSettled(needed.slice(start,start+4).map(async part => {
+          const result = await send(uploadApi,
+            {method:'upload',type:'tmpfile',path,uploadid,partseq:part},{...source,part,checksum:hashes[part]})
+          if (typeof result.md5 !== 'string' || result.md5.toLowerCase() !== hashes[part].toLowerCase())
+            throw '分片校验失败'
+        }))
+        const failed = results.find(r => r.status === 'rejected')
+        if (failed) throw failed.reason
+      }
+      return verify(await send(fileApi,{method:'create'},form({...fields,uploadid})))
+    } finally {
+      pending.delete(id)
+    }
+  }
+}

@@ -23,7 +23,7 @@ type BackupPage = { files: Backup[]; names?: string[]; has_more: boolean };
 const props = defineProps<{ folder: string; macFolders?: boolean }>();
 const macBusy = ref(false);
 const android = ref(false);
-type Schedule = { allowMobile?: boolean; mode: string; message: string; treeName?: string; lastCheck?: number; lastUpload?: number };
+type Schedule = { mediaCount?: number; allowMobile?: boolean; mode: string; message: string; treeName?: string; lastCheck?: number; lastUpload?: number };
 const schedule = ref<Schedule>({ mode: "off", message: "" });
 const manualUpload = ref(Number(localStorage.getItem("backup.lastUpload") || 0));
 function timestamp(value?: number) {
@@ -67,12 +67,12 @@ void invoke<boolean>("supports_file_backup").then(value => {
   const pending = pendingMode.value;
   void configure(!harmony && pending && ["images","videos","both"].includes(pending) ? pending : undefined);
   timer = setInterval(() => {
-    if (!changing.value && !document.hidden && (schedule.value.mode !== "off" || schedule.value.treeName)) void configure();
+    if (!changing.value && !document.hidden && (schedule.value.mode !== "off" || schedule.value.treeName || schedule.value.mediaCount)) void configure();
   }, 4000);
 });
 const scopes = ref<Scope[]>(readScopes() ?? ["files"]);
 const choices = [
-  ["files", "任意文件"], ["folder", "文件夹内所有文件"], ["images", "所有图片"], ["videos", "所有视频"],
+  ["files", "任意文件"], ["folder", "文件夹内所有文件"], ["images", harmony ? "选择相册图片" : "所有图片"], ["videos", harmony ? "选择相册视频" : "所有视频"],
 ] as const;
 const excluded = ref(new Set<number>());
 const chosen = computed(() => selected.value.filter(item => !excluded.value.has(item.index)));
@@ -326,11 +326,17 @@ function download(file: Backup) {
         </div>
       </FeaturePanel>
       <FeaturePanel name="automatic" label="自动备份" :icon="RefreshCw" hint="备份范围、上传网络与检查记录"
-        :note="schedule.mode !== 'off' || schedule.treeName ? '已开启' : '未开启'" :pinned="!!scheduleError" collapsed>
+        :note="schedule.mode !== 'off' || schedule.treeName || schedule.mediaCount ? '已开启' : '未开启'" :pinned="!!scheduleError" collapsed>
         <div class="automatic">
           <fieldset class="choices" :disabled="changing">
             <legend>{{ harmony ? "前台自动备份 · 每小时检查" : "后台自动备份 · 每小时检查" }}</legend>
-            <small v-if="harmony">首次选择后立即检查。请保持应用在前台，重启后需重新选择文件夹。</small>
+            <small v-if="harmony">首次选择后立即检查。已开始的任务会尝试在后台继续传输。若设备不支持保留文件夹授权，重启后请重新选择。</small>
+            <label v-if="harmony">
+              <input type="checkbox" value="media" :checked="!!schedule.mediaCount"
+                @change="configure(($event.target as HTMLInputElement).checked ? 'pickMedia' : 'removeMedia')" />
+              相册中选定的照片和视频
+            </label>
+            <small v-if="harmony">仅备份你选择的相册项目。新增照片或视频需要重新选择。</small>
             <label v-for="[mode,title] in (harmony ? [] : choices.slice(2))" :key="mode">
               <input type="checkbox" :value="mode" :checked="schedule.mode === mode || schedule.mode === 'both'"
                 @change="toggleAuto(mode, ($event.target as HTMLInputElement).checked)" />{{ title }}
@@ -341,6 +347,8 @@ function download(file: Backup) {
               指定文件夹内所有文件
             </label>
           </fieldset>
+          <button v-if="harmony && schedule.mediaCount" type="button" class="secondary" :disabled="changing"
+            @click="configure('pickMedia')">重新选择相册项目 · 已选 {{ schedule.mediaCount }} 项</button>
           <button v-if="schedule.treeName" type="button" class="secondary" :disabled="changing"
             @click="configure('pickFolder')">更换文件夹 · {{ schedule.treeName }}</button>
           <small>包含子目录中的文档、音频、压缩包等所有类型。同名文件只上传一次。</small>
@@ -359,7 +367,7 @@ function download(file: Backup) {
           <small role="status">{{ scheduleError || schedule.message || "勾选上方选项开启自动备份。" }}</small>
         </div>
       </FeaturePanel>
-      <CloudTargets v-if="!harmony" :folder="folder" />
+      <CloudTargets :folder="folder" />
     </template>
     <MacFolderBackup v-else-if="macFolders" :folder="folder" @working="macBusy = $event" />
     <p v-else>选择手机文件和保存下载目前支持 Android。</p>

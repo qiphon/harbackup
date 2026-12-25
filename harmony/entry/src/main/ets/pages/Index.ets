@@ -1,3 +1,7 @@
+import { cloudRequest, CloudArgs } from './Cloud';
+import { Lan } from './Lan';
+import { BackupSources } from './BackupSources';
+import { Updates } from './Updates';
 import { scanBarcode, scanCore } from '@kit.ScanKit';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { asset } from '@kit.AssetStoreKit';
@@ -10,7 +14,10 @@ import { util, buffer } from '@kit.ArkTS';
 import { cryptoFramework } from '@kit.CryptoArchitectureKit';
 
 const CHUNK = 4 * 1024 * 1024;
-interface Args {
+interface Args extends CloudArgs {
+  checksum?: string;
+  includeFolder?: boolean;
+  includeMedia?: boolean;
   id: string;
   color?: string;
   url: string;
@@ -24,24 +31,25 @@ interface Args {
   text?: string;
   part?: number;
 }
-interface Selection { index: number; name: string }
 interface Hashes { hashes: string[]; size: number }
-interface Picked { items: Selection[]; cancelled: boolean }
 
 function utf8(text: string): Uint8Array {
   return new util.TextEncoder().encodeInto(text);
 }
 
 class Bridge {
-  private tree: string = '';
-  private autoSources: string[] = [];
+  private backups: BackupSources;
+  private updates: Updates;
+  private lan: Lan;
   downloads: Downloads;
 
   private controller: webview.WebviewController;
   private context: common.UIAbilityContext;
-  private sources: string[] = [];
   private openPage: (url: string, ua: string, color: string, size: number) => void;
   constructor(controller: webview.WebviewController, context: common.UIAbilityContext, openPage: (url: string, ua: string, color: string, size: number) => void) {
+    this.backups = new BackupSources(context);
+    this.lan = new Lan(controller, context);
+    this.updates = new Updates(context);
     this.downloads = new Downloads(context);
     this.openPage = openPage;
     this.controller = controller;
@@ -59,59 +67,8 @@ class Bridge {
       JSON.stringify(ok) + ',' + JSON.stringify(data) + ')').catch(() => {});
   }
 
-  private async pick(a: Args): Promise<Picked> {
-    let options = new picker.DocumentSelectOptions();
-    options.maxSelectNumber = a.mode === 'single' ? 1 : 100;
-    if (a.mode === 'folder') options.selectMode = picker.DocumentSelectMode.FOLDER;
-    if (a.mode === 'images') options.fileSuffixFilters = ['图片|.jpg,.jpeg,.png,.webp,.heic'];
-    if (a.mode === 'videos') options.fileSuffixFilters = ['视频|.mp4,.mov,.mkv,.webm'];
-    let paths = await new picker.DocumentViewPicker(this.context).select(options);
-    if (a.mode === 'folder' && paths.length > 0) {
-      const root = paths[0];
-      paths = [];
-      for (const child of await fs.listFile(root)) {
-        const path = root + '/' + encodeURIComponent(child);
-        if ((await fs.stat(path)).isFile()) paths.push(path);
-      }
-    }
-    const items: Selection[] = [];
-    if (paths.length > 0 && !a.append) this.sources = [];
-    for (const path of paths) {
-      const index = this.sources.push(path) - 1;
-      items.push({ index: index, name: decodeURIComponent(path.substring(path.lastIndexOf('/') + 1)) });
-    }
-    return { items: items, cancelled: paths.length === 0 };
-  }
-
   private source(index: number): string {
-    return index < 0 ? this.autoSources[-index - 1] : this.sources[index];
-  }
-
-  private async folder(): Promise<string> {
-    const options = new picker.DocumentSelectOptions();
-    options.selectMode = picker.DocumentSelectMode.FOLDER;
-    options.maxSelectNumber = 1;
-    const paths = await new picker.DocumentViewPicker(this.context).select(options);
-    if (!paths.length) return '';
-    this.tree = paths[0];
-    return decodeURIComponent(this.tree.substring(this.tree.lastIndexOf('/') + 1)) || '已授权目录';
-  }
-
-  private async scan(): Promise<Selection[]> {
-    const root = this.tree;
-    if (!root) throw new Error('folder');
-    const items: Selection[] = [];
-    const paths: string[] = [];
-    for (const child of await fs.listFile(root, { recursion: true })) {
-      const parts = child.split('/').filter((piece: string) => piece.length > 0);
-      if (!parts.length || parts.includes('..')) continue;
-      const path = root + '/' + parts.map((piece: string) => encodeURIComponent(piece)).join('/');
-      if ((await fs.stat(path)).isFile()) {
-        items.push({ index: -paths.push(path), name: parts[parts.length - 1] });
-      }
-    }
-    this.autoSources = paths;
-    return items;
+    return this.backups.source(index);
   }
 
   private async thumbnail(url: string): Promise<string> {
@@ -142,8 +99,13 @@ class Bridge {
   }
 
   private async hash(a: Args): Promise<Hashes> {
-    const size = a.text !== undefined ? buffer.from(a.text, 'utf-8').length :
-      (await fs.stat(this.source(a.index))).size;
+    let size = 0;
+    if (a.text !== undefined) size = buffer.from(a.text, 'utf-8').length;
+    else {
+      const file = await fs.open(this.source(a.index), fs.OpenMode.READ_ONLY);
+      try { size = (await fs.stat(file.fd)).size; }
+      finally { await fs.close(file); }
+    }
     if (size < 1 || size > CHUNK * 1024) throw new Error('size');
     const hashes: string[] = [];
     for (let part = 0; part * CHUNK < size; part++) {
@@ -164,6 +126,9 @@ class Bridge {
       const head = utf8('--' + boundary + '\r\nContent-Disposition: form-data; name="file"; filename="part"\r\nContent-Type: application/octet-stream\r\n\r\n');
       const tail = utf8('\r\n--' + boundary + '--\r\n');
       const data = await this.block(a, a.part);
+      const md = cryptoFramework.createMd('MD5');
+      await md.update({ data: data });
+      if (buffer.from((await md.digest()).data).toString('hex') !== a.checksum) throw new Error('changed');
       const bytes = new Uint8Array(head.length + data.length + tail.length);
       bytes.set(head); bytes.set(data, head.length); bytes.set(tail, head.length + data.length);
       body = bytes.buffer;
@@ -212,9 +177,17 @@ class Bridge {
 
   private async perform(action: string, a: Args): Promise<Object> {
     switch (action) {
+      case 'updateVersion': return this.updates.version();
+      case 'updateQuery': return this.updates.query(a.mode);
+      case 'saveUpdate': return this.updates.save(a);
+      case 'updateProgress': return this.updates.progress;
+      case 'cancelUpdate': return this.updates.cancel();
+      case 'lan': return this.lan.perform(a);
+      case 'cloudRequest': return cloudRequest(a, a.index < 0 ? this.source(a.index) : '');
+      case 'cloudKey':
       case 'credentials': {
         const attrs: asset.AssetMap = new Map();
-        attrs.set(asset.Tag.ALIAS, utf8('autobackup.baidu'));
+        attrs.set(asset.Tag.ALIAS, utf8(action === 'cloudKey' ? 'autobackup.cloud-key' : 'autobackup.baidu'));
         if (a.text !== undefined) {
           attrs.set(asset.Tag.SECRET, utf8(a.text));
           attrs.set(asset.Tag.CONFLICT_RESOLUTION, asset.ConflictResolution.OVERWRITE);
@@ -255,8 +228,17 @@ class Bridge {
         return result.originalValue;
       }
       case 'thumbnail': return this.thumbnail(a.url);
-      case 'autoFolder': return this.folder();
-      case 'scanFolder': return this.scan();
+      case 'autoFolder': return this.backups.folder();
+      case 'restoreFolder': return this.backups.restore(a.id);
+      case 'forgetFolder': return this.backups.forget();
+      case 'uploadCheckpoint': return this.backups.checkpoint(a.id, a.text);
+      case 'backupBegin': return this.backups.begin();
+      case 'backupActive': return this.backups.active();
+      case 'backupEnd': return this.backups.end();
+      case 'autoMedia': return this.backups.mediaPicker();
+      case 'restoreMedia': return this.backups.restoreMedia(a.id);
+      case 'forgetMedia': return this.backups.forgetMedia();
+      case 'scanFolder': return this.backups.scan(a.includeFolder === true, a.includeMedia === true);
       case 'wifi': {
         const caps = await connection.getNetCapabilities(await connection.getDefaultNet());
         return caps.bearerTypes.includes(connection.NetBearType.BEARER_WIFI);
@@ -265,7 +247,7 @@ class Bridge {
       case 'cancelDownload': return this.downloads.cancel(a.id);
       case 'retryDownload': return this.downloads.retry(a.id);
       case 'uuid': return util.generateRandomUUID();
-      case 'pick': return this.pick(a);
+      case 'pick': return this.backups.pick(a.mode, a.append);
       case 'hash': return this.hash(a);
       case 'request': return this.request(a, false);
       case 'save': return this.request(a, true);
@@ -367,6 +349,7 @@ struct Index {
       Web({ src: $rawfile('index.html'), controller: this.controller })
         .width('100%').height('100%')
         .javaScriptAccess(true).domStorageAccess(true)
+        .onShowFileSelector((event) => event ? this.selectWebFiles(event) : false)
         .visibility(this.pageUrl.length > 0 ? Visibility.Hidden : Visibility.Visible)
         .javaScriptProxy({ object: this.bridge, name: 'AutoBackup', methodList: ['call'], controller: this.controller })
         .onLoadIntercept((event) => {

@@ -1,7 +1,11 @@
+import { createUploader } from './backupUpload.mjs'
+import { createCloudTargets } from './cloud.mjs'
+import { createUpdates } from './update.mjs'
+import { createLan } from './lan.mjs'
 import { clearLog, readLog, writeLog } from './log.mjs'
 import { createScheduler } from './scheduler.mjs'
 import { validatePreferences } from '../src/browserPreferences.ts'
-import { parseEndpoint } from '../src/lanPairing.ts'
+import { parseEndpoint, parsePairCode } from '../src/lanPairing.ts'
 import { seal, unseal } from './profile.mjs'
 const api = 'https://pan.baidu.com/rest/2.0/xpan/'
 const oauth = 'https://openapi.baidu.com/oauth/2.0/'
@@ -39,8 +43,28 @@ export function createCommands(native, storage = globalThis.localStorage) {
   let account = {}, pending, generation = 0
   const files = new Map()
   const devices=()=>knownDevices(JSON.parse(storage.getItem('lan.known')||'[]'))
-  const scheduler=createScheduler(native,storage,invoke)
-  let loading
+  const upload = createUploader(native, json, () => account, () => generation)
+  const cloud = createCloudTargets(native, storage, () => account, upload)
+  const updates = createUpdates(native)
+  const scheduler = createScheduler(native, storage, invoke, cloud.sync)
+  let loading, refresh
+  const credentials = (login,data) => ({
+    ...login, access_token:data.access_token, refresh_token:data.refresh_token || login.refresh_token,
+    expires: data.expires_in > 0 ? Date.now()+Number(data.expires_in)*1000 : 0
+  })
+  async function renew() {
+    if (!account.refresh_token || !account.expires || account.expires>Date.now()+60000) return
+    const rev=generation
+    if (refresh?.rev===rev) return refresh.result
+    const result=(async()=>{
+      const reply=await json(oauth+'token',{grant_type:'refresh_token',refresh_token:account.refresh_token,
+        client_id:account.appKey,client_secret:account.secretKey})
+      if(rev!==generation || !reply.access_token) throw '请重新授权百度网盘'
+      await persist(credentials(account,reply))
+    })()
+    refresh={rev,result}
+    try { await result } finally { if(refresh?.result===result) refresh=undefined }
+  }
   async function persist(next) {
     const rev=generation
     await native('credentials',{text:JSON.stringify(next)})
@@ -49,6 +73,9 @@ export function createCommands(native, storage = globalThis.localStorage) {
   async function json(url, params, options = {}) {
     const text = await native('request', { url:url+'?'+form(params), ...options })
     const data = JSON.parse(text.replace(/"fs_id"\s*:\s*(\d+)/g,'"fs_id":"$1"'))
+    if ((data.errno || data.error_code) && [data.errmsg,data.error_msg,data.error_description,data.error]
+        .some(msg=>typeof msg==='string' && /uploadid/i.test(msg) && /expired|invalid|not found|过期|无效|不存在/i.test(msg)))
+      throw '上传会话已过期'
     if (data.errno || data.error_code || data.error && !['authorization_pending','slow_down'].includes(data.error))
       throw '百度网盘请求失败 ' + (data.errno || data.error_code || data.error)
     return data
@@ -56,6 +83,8 @@ export function createCommands(native, storage = globalThis.localStorage) {
   async function disk(endpoint, params, options) {
     if (!account.access_token) throw '请先登录'
     const rev = generation
+    await renew()
+    if (generation !== rev) throw '账号已切换'
     const result = await json(endpoint, {...params, access_token:account.access_token}, options)
     if (generation !== rev) throw '账号已切换'
     return result
@@ -79,39 +108,31 @@ export function createCommands(native, storage = globalThis.localStorage) {
     url.searchParams.set('access_token',account.access_token)
     return {url:url.href,name:item.name,size:item.size}
   }
-  async function upload(path, source, guard) {
-    const rev = generation
-    const {size, hashes} = await native('hash',source)
-    if (rev!==generation) throw '账号已切换'
-    await guard?.()
-    const fields = {path,size,isdir:0,rtype:0,block_list:JSON.stringify(hashes)}
-    const pre = await disk(api+'file',{method:'precreate'},{body:form({...fields,autoinit:1})})
-    if (pre.return_type===2) return path
-    if (!pre.uploadid || !Array.isArray(pre.block_list)) throw '预上传失败'
-    for (const part of pre.block_list) {
-      await guard?.()
-      const result = await disk('https://d.pcs.baidu.com/rest/2.0/pcs/superfile2',
-        {method:'upload',type:'tmpfile',path,uploadid:pre.uploadid,partseq:part},{...source,part:Number(part)})
-      if (result.md5!==hashes[part]) throw '分片校验失败'
-    }
-    await guard?.()
-    await disk(api+'file',{method:'create'},{body:form({...fields,uploadid:pre.uploadid})})
-    return path
-  }
   const name = () => storage.getItem('lan.name') || '鸿蒙设备'
+  const lan = createLan(native, storage, devices, name)
   return invoke
   async function invoke(command,a={},guard) {
-    if (command.startsWith('baidu_') || command==='local_profile') {
+    if (command.startsWith('baidu_') || command==='cloud_targets' || command==='media_backup' || command==='local_profile') {
       loading ??= native('credentials',{}).then(text=>{account=JSON.parse(text)}).catch(error=>{loading=undefined;throw error})
       await loading
     }
+    if (command==='upload_backup_file' || command==='backup_configuration') await renew()
+    if (lan.handles(command)) return lan.invoke(command, a, guard)
     switch(command) {
+      case 'cloud_targets': return cloud.manage(a.request)
+      case 'screen_platform': return 'harmonyos'
+      case 'update_info': return updates.info()
+      case 'check_update': return updates.check(a.actions)
+      case 'install_update': return updates.save(a.build)
+      case 'update_progress': return native('updateProgress')
+      case 'reset_update': return native('cancelUpdate')
       case 'baidu_auth_status': return {status:account.access_token?'connected':pending?'pending':'idle',
         user_code:pending?.user_code??null,saved_app_key:account.appKey??null,error:null}
       case 'baidu_start_device_auth': {
         const rev = ++generation
-        files.clear(); scheduler.stop()
         pending = undefined
+        files.clear(); scheduler.stop(); await cloud.pauseAll()
+        if (rev!==generation) return
         account = {appKey:a.appKey,secretKey:a.secretKey || (a.appKey===account.appKey && account.secretKey)}
         if (!account.secretKey) throw '请输入 Secret Key'
         await persist(account)
@@ -126,11 +147,11 @@ export function createCommands(native, storage = globalThis.localStorage) {
         const code = pending
         const data = await json(oauth+'token',{grant_type:'device_token',code:code.device_code,
           client_id:account.appKey,client_secret:account.secretKey})
-        if (pending===code && data.access_token) {await persist({...account,access_token:data.access_token}); if (code===pending) pending=undefined}
+        if (pending===code && data.access_token) {await persist(credentials(account,data)); if (code===pending) pending=undefined}
         return
       }
       case 'baidu_reset_auth':
-        generation++; files.clear(); scheduler.stop(); pending=undefined
+        generation++; pending=undefined; files.clear(); scheduler.stop(); await cloud.pauseAll()
         await persist(a.forget?{}:{appKey:account.appKey,secretKey:account.secretKey})
         return
       case 'clear_system_log': return clearLog(storage)
@@ -187,23 +208,32 @@ export function createCommands(native, storage = globalThis.localStorage) {
           lan_devices:knownDevices(data.lan_devices??[]),homepage:data.homepage == null ? undefined : link(data.homepage),lan_display_name:data.lan_display_name, bookmarks:data.bookmarks}
       }
       case 'backup_configuration': {
+        const rev=generation
         const path=directory(a.folder)+'/autobackup-config-'+await native('uuid')+'.json'
+        if (rev!==generation) throw '账号已切换'
         return upload(path,{text:JSON.stringify({schema_version:a.bookmarks?2:1,authorization_mode:'device_code',
           browser:a.browser?validatePreferences(a.browser):undefined,lan_devices:devices(),
           homepage:a.homepage ? link(a.homepage) : undefined,lan_display_name:name(),bookmarks:a.bookmarks})})
       }
       case 'upload_backup_file': {
         if (!a.name || /[\\/]/.test(a.name)) throw '文件名无效'
-        return upload(directory(a.folder)+'/autobackup-file-'+await native('uuid')+'-'+a.name,{index:a.index},guard)
+        const rev=generation
+        const path=directory(a.folder)+'/autobackup-file-'+await native('uuid')+'-'+a.name
+        if (rev!==generation) throw '账号已切换'
+        return upload(path,{index:a.index},guard)
       }
       case 'supports_mac_folder_backup': return false
       case 'supports_file_backup': return true
       case 'select_backup_sources': return native('pick',a)
       case 'media_backup':
         return scheduler.configure(a)
-      case 'backup_permissions': case 'browser_bookmarks': case 'lan_status': case 'check_update': return null
+      case 'backup_permissions': case 'browser_bookmarks': return null
       case 'lan_scan_pair': {
         const code=await native('scanRoom')
+        if (code.startsWith('autobackup://pair/')) {
+          parsePairCode(code)
+          return code
+        }
         if(!/^http:\/\/[0-9.]+:[0-9]+\/\?code=[0-9a-f]{12}$/i.test(code)) throw '请扫描对方「浏览器互传」二维码'
         return invoke('lan_send',{link:code})
       }
@@ -229,21 +259,15 @@ export function createCommands(native, storage = globalThis.localStorage) {
         storage.setItem('lan.known',JSON.stringify(knownDevices([...merged.values()])))
         return
       }
-      case 'forget_lan_device':
-        storage.setItem('lan.known',JSON.stringify(devices().filter(d=>d.name!==a.device.name||d.ip!==a.device.ip)))
-        return
-      case 'lan_sharing_status': return {known:devices(),enabled:false,name:name(),devices:[],connections:[],error:null}
-      case 'lan_history': return []
       case 'browser_downloads': return native('downloads')
       case 'cancel_browser_download': return native('cancelDownload',{id:a.id})
       case 'retry_browser_download': return native('retryDownload',{id:a.id})
-      case 'update_info': return {version:'1.0.0',supported:false}
       case 'profile_history': return Object.keys(JSON.parse(storage.getItem('profiles')||'{}')).reverse()
       case 'local_profile': {
         const records=JSON.parse(storage.getItem('profiles')||'{}')
         if (a.action==='export') {
           const login = {...account}
-          if (!a.includeLogin) delete login.access_token
+          if (!a.includeLogin) { delete login.access_token; delete login.refresh_token; delete login.expires }
           const text=await seal({login,folder:a.folder,scopes:a.scopes,name:name()},a.password)
           if (!await native('writeProfile',{text})) return {done:false}
           const entries = Object.entries(records).slice(-4)
@@ -260,7 +284,7 @@ export function createCommands(native, storage = globalThis.localStorage) {
           data.scopes && (!Array.isArray(data.scopes) || data.scopes.some(s=>!['files','folder','images','videos'].includes(s)))) throw '配置无效'
         if (!globalThis.confirm('恢复目录 '+data.folder+' 的设置并替换当前授权？')) return {done:false}
         storage.setItem('lan.name',data.name)
-        generation++; files.clear(); scheduler.stop(); pending=undefined; await persist(data.login)
+        generation++; files.clear(); scheduler.stop(); await cloud.pauseAll(); pending=undefined; await persist(data.login)
         return {done:true,folder:data.folder,scopes:data.scopes,mode:'off',hasLogin:!!account.access_token}
       }
       case 'plugin:app|exit': return native('exit')
