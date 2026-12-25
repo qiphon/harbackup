@@ -1,0 +1,86 @@
+# @Description 使用 Linux ARM64 验证 macOS 双架构编译及通用安装包，不参与正式发布。
+# @FilePath .github/workflows/macos-cross.yml
+name: macOS cross-build on Linux ARM64
+
+on:
+  push:
+    branches-ignore: ["harmonyos"]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  compile:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [aarch64-apple-darwin, x86_64-apple-darwin]
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - run: npm ci
+      - run: npm run build
+      - name: Cross-compile Tauri and check Mach-O
+        env:
+          TARGET: ${{ matrix.target }}
+        run: bash .github/scripts/cross-macos.sh "$TARGET"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: macos-slice-${{ matrix.target }}
+          path: slices/autobackup-*
+          if-no-files-found: error
+          retention-days: 1
+
+  bundle:
+    needs: compile
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          pattern: macos-slice-*
+          merge-multiple: true
+          path: slices
+      - name: Install ARM64 packaging tools
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends genisoimage cmake zlib1g-dev
+          cd "$RUNNER_TEMP"
+          archive=apple-codesign-0.29.0-aarch64-unknown-linux-musl
+          curl -fsSL --retry 3 -o rcodesign.tar.gz "https://github.com/indygreg/apple-platform-rs/releases/download/apple-codesign%2F0.29.0/$archive.tar.gz"
+          echo "4af92c87ddf52f5f2d1258a3b4e56c7dcb8f1b2468df744976c5f139e031961f  rcodesign.tar.gz" | sha256sum -c -
+          mkdir -p tools libdmg
+          tar -xzf rcodesign.tar.gz --strip-components=1 -C tools "$archive/rcodesign"
+          curl -fsSL --retry 3 -o dmg.tar.gz https://codeload.github.com/fanquake/libdmg-hfsplus/tar.gz/1cc791e4173da9cb0b0cc16c5a1aaa25d5eb5efa
+          echo "06e0c8800e4a6f5d53ac32ab7e39ce92f5e73a3ae3556cf524b597512e5c8743  dmg.tar.gz" | sha256sum -c -
+          tar -xzf dmg.tar.gz --strip-components=1 -C libdmg
+          cmake -S libdmg -B build-dmg -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-dmg --target dmg-bin --parallel
+          install -m755 build-dmg/dmg/dmg tools/dmg
+          echo "$RUNNER_TEMP/tools" >> "$GITHUB_PATH"
+      - name: Build ad-hoc signed Universal app, ZIP and DMG
+        run: python3 .github/scripts/package-macos-cross.py
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: cross-macos-universal
+          path: cross-bundle/
+          if-no-files-found: error
+          compression-level: 0

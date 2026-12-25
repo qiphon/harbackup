@@ -1,0 +1,16 @@
+[package]
+name = "backup-storage"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+baidu-netdisk = { path = "../baidu-netdisk" }
+rusqlite = { version = "0.37", features = ["bundled"] }
+reqwest = { version="0.12", default-features=false, features=["blocking","json","rustls-tls"] }
+serde = {version="1", features=["derive"]}
+serde_json = "1"
+rusty-s3 = {version="0.8",default-features=false}
+
+[dev-dependencies]
+mockito = "1"

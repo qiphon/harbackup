@@ -1,0 +1,49 @@
+name: HarBackup HarmonyOS
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+concurrency:
+  group: harmony-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  harmony:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npm test
+      - run: HARMONY_BUILD=1 npm run build -- --base ./ && node harmony/bundle.mjs
+      - uses: ErBWs/setup-ohos@4dbb63025116eb6165ceac58a4bf47cbdc5ac721
+        with:
+          version: '6.1.1.280'
+      - name: Assemble and verify unsigned HAP
+        working-directory: harmony
+        run: |
+          set -euo pipefail
+          node -e "const fs=require('fs'),p='AppScope/app.json5',j=JSON.parse(fs.readFileSync(p));j.app.versionCode=Number(process.env.GITHUB_RUN_NUMBER);fs.writeFileSync(p,JSON.stringify(j))"
+          ohpm install --all
+          hvigorw assembleHap --mode module -p product=default -p module=entry@default -p buildMode=release --no-daemon
+          mkdir artifacts
+          cp entry/build/default/outputs/default/entry-default-unsigned.hap artifacts/AutoBackup-HarmonyOS-unsigned.hap
+          cd artifacts
+          unzip -tq AutoBackup-HarmonyOS-unsigned.hap
+          unzip -Z1 AutoBackup-HarmonyOS-unsigned.hap | grep 'rawfile/index.html$'
+          sha256sum *.hap > SHA256SUMS
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: AutoBackup-HarmonyOS-unsigned
+          path: harmony/artifacts/
+          if-no-files-found: error

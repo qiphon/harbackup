@@ -1,0 +1,73 @@
+# @Description Linux ARM64 编译 iOS 静态库，Intel Mac 只负责 Swift、链接和封包。
+# @FilePath .github/workflows/ios-cross.yml
+name: iOS cross-build on Linux ARM64
+
+on:
+  push:
+    branches-ignore: ["harmonyos"]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  compile:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [aarch64-apple-ios, aarch64-apple-ios-sim]
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - run: npm ci
+      - run: npm run build
+      - name: Compile Rust and stage Swift sources
+        env:
+          TARGET: ${{ matrix.target }}
+          RUSTUP_TOOLCHAIN: "1.101.0"
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang llvm jq unzip
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target "$TARGET"
+          bash .github/scripts/cross-ios.sh "$TARGET"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: ios-core-${{ matrix.target }}
+          path: target/ios-cross/ios-core-${{ matrix.target }}/
+          if-no-files-found: error
+          retention-days: 7
+
+  bundle:
+    needs: compile
+    runs-on: macos-26-intel
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          pattern: ios-core-*
+          path: target/ios-cross/
+      - name: Link Swift plugins and verify the device and simulator bundles
+        run: python3 .github/scripts/package-ios-cross.py
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: cross-ios-arm64
+          path: target/ios-bundle/
+          if-no-files-found: error
+          compression-level: 0

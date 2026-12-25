@@ -1,0 +1,12 @@
+[package]
+name = "tauri-plugin-autobackup-permissions"
+version = "0.1.0"
+edition = "2024"
+links = "tauri-plugin-autobackup-permissions"
+publish = false
+
+[dependencies]
+tauri = "2"
+
+[build-dependencies]
+tauri-plugin = { version = "2", features = ["build"] }

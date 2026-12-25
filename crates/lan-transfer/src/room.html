@@ -1,0 +1,305 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>AutoBackup · 局域网互传</title>
+<style>
+:root{color-scheme:light dark;--bg:#f6f8f8;--text:#172321;--muted:#526362;--surface:#fff;--border:#c4d1cf;--accent:#08664f;--on-accent:#fff}
+@media(prefers-color-scheme:dark){:root{--bg:#101113;--text:#fafafa;--muted:#b5bec5;--surface:#1b1e21;--border:#42464b;--accent:#84dfc1;--on-accent:#09251c}}
+*{box-sizing:border-box}body{margin:auto;padding:24px 16px;max-width:680px;background:var(--bg);color:var(--text);font:16px/1.5 system-ui}h1{font-size:22px}small,p,#castHint{color:var(--muted)}[hidden]{display:none!important}form{display:flex;gap:8px;margin:12px 0}
+input,button{font:inherit;border-radius:12px;padding:10px;border:1px solid var(--border);background:var(--surface);color:inherit}input{min-width:0;flex:1}button{cursor:pointer;background:var(--accent);color:var(--on-accent);font-weight:600}button:disabled{opacity:.5}
+:focus-visible{outline:2px solid var(--accent);outline-offset:2px}#inbox{padding-inline:4px}article{padding:10px 0;border-bottom:1px solid var(--border);overflow-wrap:anywhere;white-space:pre-wrap}#feed{max-height:50vh;overflow:auto}article button{background:transparent;color:var(--accent);text-align:left;max-width:100%;overflow-wrap:anywhere}
+.photo{display:flex;align-items:center;gap:12px}.photo button{min-width:0}.photo .thumb{flex:none;width:clamp(76px,24vw,112px);aspect-ratio:1;padding:0;overflow:hidden;text-align:center;font-size:14px;cursor:zoom-in}
+#selected{overflow:auto;padding:4px}#selected:empty{display:none}
+.thumb img{display:block;width:100%;height:100%;object-fit:cover}
+dialog{width:fit-content;max-width:94vw;padding:12px;border:1px solid var(--border);border-radius:16px;color:inherit;background:var(--surface)}
+dialog:not([open]){display:none}dialog::backdrop{background:#000b}dialog form{align-items:center;justify-content:space-between;margin:0 0 12px}dialog strong{white-space:nowrap;text-overflow:ellipsis;overflow:hidden}dialog button{flex:none}
+dialog img{display:block;margin:auto;max-width:100%;max-height:calc(90vh - 90px);max-height:calc(90dvh - 90px);object-fit:contain}
+</style>
+<h1>局域网互传</h1>
+<small>仅在可信内网使用。房间成员均可查看最近 100 条消息和文件，传输未经加密。</small>
+<form id="login" hidden><input aria-label="浏览器访问码" placeholder="输入设备上的浏览器访问码" required maxlength="12" autocomplete="off" type="password"><button>连接</button></form>
+<main hidden>
+<section style="margin:16px 0;padding:16px;background:var(--surface);border-radius:14px">
+<label id="qualityLabel">发送画质（长边上限） <select id="castQuality" style="font:inherit;padding:6px"><option value="960">流畅 · 960 px</option><option value="1440" selected>高清 · 1440 px</option><option value="1920">超清 · 1920 px</option><option value="2560">2K · 2560 px</option></select></label>
+<button id="cast">投屏到 AutoBackup</button>
+<button id="endCast" hidden>停止投屏</button>
+<div id="castHint" aria-live="polite" style="margin-top:10px"></div>
+</section>
+<details open><summary id="fileCount">接收文件 · 0</summary>
+<div id="inbox" style="max-height:28vh;overflow:auto" aria-live="polite"></div></details>
+<div id="feed" aria-live="polite"></div>
+<form id="chat"><input placeholder="输入消息" aria-label="消息" required maxlength="4096"><button>发送</button></form>
+<form id="upload"><input aria-label="选择文件" type="file" multiple required><button>发送文件</button></form>
+<div id="selected" class="photo" aria-label="待发送图片"></div>
+
+<button id="leave">退出房间</button>
+</main>
+<dialog id="preview" aria-labelledby="previewName">
+<form method="dialog"><strong id="previewName"></strong><button autofocus>关闭</button></form>
+<img id="fullPhoto" alt="">
+</dialog>
+<p role="status"></p>
+<script>
+function encodeCast(canvas,edge){
+ for(const q of [edge===960?0.65:edge>=1920?0.9:0.8,0.45,0.2,0.09]){
+  const data=canvas.toDataURL('image/jpeg',q).split(',')[1];
+  if(data.length<=800000)return data;
+ }
+ throw Error('投屏画面过大');
+}
+const $=s=>document.querySelector(s), login=$('#login'), main=$('main'), feed=$('#feed'), statusLine=$('p'), chat=$('#chat'), upload=$('#upload');
+const sessionKey='autobackup.room';
+function remember(value){
+ try{if(value)sessionStorage.setItem(sessionKey,value);else sessionStorage.removeItem(sessionKey)}catch{}
+}
+let code='', last='', timer, busy=false;
+async function request(path,options={}){
+ const res=await fetch('/room/'+path,{...options,cache:'no-store',headers:{...options.headers,'X-Room-Code':code},redirect:'error'});
+ if(!res.ok){if(res.status===401) leave();throw Error(await res.text())}
+ return res;
+}
+function leave(){
+ clearSelection();removeFiles();
+ remember("");$("#inbox").replaceChildren();$("#fileCount").textContent="接收文件 · 0";
+ stopCast();
+ clearTimeout(timer); code=last=''; feed.replaceChildren(); main.hidden=true; login.hidden=false; login.reset(); chat.reset();upload.reset();statusLine.textContent='';
+}
+function download(file){
+ const form=document.createElement('form'),input=document.createElement('input');
+ form.target='_self';form.method='post';form.action='/room/download/'+encodeURIComponent(file.id);
+ input.type='hidden';input.name='code';input.value=code;form.append(input);document.body.append(form);form.submit();form.remove();
+}
+const files=new Map(),viewer=$('#preview'),fullPhoto=$('#fullPhoto');
+viewer.onclose=()=>{if(!viewer.open)fullPhoto.removeAttribute('src')};
+viewer.onclick=e=>{if(e.target===viewer)viewer.close()};
+fullPhoto.onerror=()=>{if(viewer.open)viewer.close()};
+function removeFiles(keep=new Set()){
+ for(const [id,entry] of files){
+  if(keep.has(id))continue;
+  entry.dispose?.();entry.row.remove();files.delete(id);
+ }
+}
+function previewPhoto(entry,file,local){
+ const ext=file.name.trimEnd().match(/\.(png|jpe?g|webp|gif|bmp|avif)$/i)?.[1].toLowerCase();
+ if(!ext||!Number.isSafeInteger(file.bytes)||file.bytes<=0||file.bytes>20*1024*1024||!viewer.showModal)return;
+ const button=document.createElement('button'),image=document.createElement('img');
+ button.className='thumb';button.disabled=true;button.textContent='加载中…';
+ button.setAttribute('aria-label','预览 '+file.name);button.setAttribute('aria-haspopup','dialog');
+ image.alt='';image.decoding='async';
+ const controller=new AbortController();
+ let url,observer,deadline;
+ entry.dispose=()=>{
+  observer?.disconnect();controller.abort();clearTimeout(deadline);
+  image.onload=image.onerror=null;image.removeAttribute('src');
+  if(url){
+   if(fullPhoto.src===url){if(viewer.open)viewer.close();fullPhoto.removeAttribute('src')}
+   URL.revokeObjectURL(url);url='';
+  }
+ };
+ const failed=()=>{entry.dispose?.();entry.dispose=null;button.remove()};
+ image.onerror=failed;
+ image.onload=()=>{clearTimeout(deadline);button.disabled=false};
+ button.onclick=()=>{
+  $('#previewName').textContent=file.name;
+  fullPhoto.src=url;viewer.showModal();
+ };
+ async function load(){
+  if(deadline!==undefined||controller.signal.aborted)return;
+  observer?.disconnect();deadline=setTimeout(failed,15000);
+  try{
+   let blob=local;
+   if(!blob){
+    const res=await request('download/'+encodeURIComponent(file.id),{
+     method:'POST',body:new URLSearchParams({code}),signal:controller.signal
+    });
+    if(controller.signal.aborted)return;
+    if(Number(res.headers.get('content-length'))!==file.bytes)return failed();
+    blob=await res.blob();
+   }
+   if(controller.signal.aborted)return;
+   if(blob.size!==file.bytes)return failed();
+   url=URL.createObjectURL(blob.slice(0,blob.size,'image/'+(ext==='jpg'?'jpeg':ext)));
+   image.src=url;button.replaceChildren(image);
+  }catch{failed()}
+ }
+ if(globalThis.IntersectionObserver){
+  observer=new IntersectionObserver(items=>{if(items.some(item=>item.isIntersecting))load()});
+  observer.observe(button);
+ }else load();
+ return button;
+}
+const selection=[];
+function clearSelection(){
+ for(const entry of selection)entry.dispose?.();
+ selection.length=0;
+ $('#selected').replaceChildren();
+}
+upload.elements[0].onchange=()=>{
+ clearSelection();
+ for(const file of upload.elements[0].files){
+  const entry={};
+  const thumb=previewPhoto(entry,{name:file.name,bytes:file.size},file);
+  if(thumb){selection.push(entry);$('#selected').append(thumb)}
+ }
+};
+function render(rows){
+ const data=JSON.stringify(rows);if(data===last)return;last=data;
+ const bottom=feed.scrollHeight-feed.scrollTop-feed.clientHeight<40;
+ const inbox=$('#inbox');
+ const ids=new Set(rows.filter(item=>item.file).map(item=>item.file.id));
+ removeFiles(ids);
+ $('#fileCount').textContent='接收文件 · '+ids.size;
+ feed.replaceChildren();
+ for(const item of rows){
+  if(item.file&&files.has(item.file.id))continue;
+  const row=document.createElement('article'),who=document.createElement('small');
+  who.textContent=item.sender;row.append(who,document.createElement('br'));
+  if(item.file){
+   const btn=document.createElement('button');btn.textContent='下载 '+item.file.name+' · '+item.file.bytes+' B';
+   btn.onclick=()=>download(item.file);
+   const entry={row};files.set(item.file.id,entry);
+   const thumb=previewPhoto(entry,item.file);
+   if(thumb){
+    const group=document.createElement('div');group.className='photo';
+    group.append(thumb,btn);row.append(group);
+   }else row.append(btn);
+  }else row.append(document.createTextNode(item.text));
+  if(item.file)inbox.prepend(row);else feed.append(row);
+ }
+ if(bottom)feed.scrollTop=feed.scrollHeight;
+}
+async function poll(attempt=0){
+ const session=code;
+ try{
+  const rows=await (await request('events',{signal:AbortSignal.timeout(8000)})).json();
+  if(session!==code)return;
+  statusLine.textContent=statusLine.textContent==='正在连接…'?'':statusLine.textContent;
+  if(main.hidden)remember(session);
+  login.hidden=true;main.hidden=false;render(rows);
+  if(statusLine.textContent==='正在重新连接…'||statusLine.textContent==='连接中断，正在重试…')statusLine.textContent='';
+ }catch(e){
+  if(main.hidden && code && attempt<2){
+   statusLine.textContent='正在重新连接…';
+   timer=setTimeout(()=>poll(attempt+1),2000);
+   return;
+  }
+  if(main.hidden){login.hidden=false;login.elements[0].value=code}
+  statusLine.textContent=main.hidden?e.message:'连接中断，正在重试…';
+ }
+ if(code && !main.hidden && session===code)timer=setTimeout(poll,1500);
+}
+login.onsubmit=async e=>{e.preventDefault();clearTimeout(timer);statusLine.textContent='正在连接…';code=login.elements[0].value.trim().toLowerCase();login.elements[1].disabled=true;try{await poll()}finally{login.elements[1].disabled=false}};
+$('#leave').onclick=leave;
+for(const form of [chat,upload])form.onsubmit=async e=>{
+ e.preventDefault();if(busy)return;busy=true;
+ const field=form.elements[0];field.disabled=true;form.elements[1].disabled=true;$('#leave').disabled=true;
+ try{
+  if(form===chat)await request('events',{method:'POST',body:field.value});
+  else for(const file of Array.from(field.files)){
+   statusLine.textContent='发送中 · '+file.name;
+   await request('upload/'+encodeURIComponent(file.name),{method:'PUT',body:file});
+  }
+  if(form===upload)clearSelection();
+  form.reset();statusLine.textContent='已发送';
+ }catch(err){statusLine.textContent='发送失败 · '+err.message}
+ finally{busy=false;field.disabled=false;form.elements[1].disabled=false;$('#leave').disabled=false}
+};
+function connectFromLink(){
+ const codes=new URLSearchParams(location.search).getAll('code');
+ if(codes.length){
+  remember('');
+  history.replaceState(null,'',location.pathname);
+ }else{
+  try{const saved=sessionStorage.getItem(sessionKey);if(saved)codes.push(saved)}catch{}
+  if(!codes.length){login.hidden=false;return}
+ }
+ if(codes.length!==1 || !/^[a-f0-9]{12}$/i.test(codes[0])){
+  login.hidden=false;
+  statusLine.textContent='链接无效，请重新扫码或输入访问码';
+  return;
+ }
+ login.elements[0].value=codes[0];
+ login.hidden=true;
+ statusLine.textContent='正在连接…';
+ login.requestSubmit();
+}
+const castButton=$('#cast'),endCast=$('#endCast'),hint=$('#castHint');
+const direct=globalThis.isSecureContext && !!navigator.mediaDevices?.getDisplayMedia;
+document.querySelector('#qualityLabel').hidden=!direct;
+if(!direct)castButton.textContent='下载投屏页';
+const instructions=direct?'选择屏幕、窗口或标签页，仅分享画面。':'此页面无法直接采集屏幕。请用支持屏幕共享的电脑浏览器下载投屏页，3 分钟内打开，无需再次输入访问码。仅分享画面，请勿转发文件。';
+hint.textContent=instructions;
+let current=null;
+function stopCast(reason=instructions){
+ const s=current;current=null;
+ hint.textContent=reason;castButton.disabled=false;endCast.hidden=true;
+ if(!s)return;
+ clearTimeout(s.timer);
+ s.stream?.getTracks().forEach(track=>track.stop());
+ if(s.video)s.video.srcObject=null;
+ if(s.key)fetch('/room/cast',{method:'PUT',headers:{'X-Cast-Key':s.key},body:'',keepalive:true,redirect:'error'}).catch(()=>{});
+}
+endCast.onclick=()=>stopCast('投屏已结束');
+globalThis.addEventListener?.('pagehide',()=>{stopCast();removeFiles();clearSelection();last=''});
+async function publish(s){
+ if(current!==s)return;
+ try{
+  const video=s.video,canvas=s.canvas;
+  const w=video.videoWidth,h=video.videoHeight;
+  if(!w||!h)throw Error();
+  const edge=Number(document.querySelector('#castQuality').value);
+ const scale=Math.min(1,edge/Math.max(w,h));
+  const width=Math.round(w*scale),height=Math.round(h*scale);
+  if(canvas.width!==width||canvas.height!==height){canvas.width=width;canvas.height=height}
+  canvas.getContext('2d').drawImage(video,0,0,width,height);
+  const res=await fetch('/room/cast',{method:'PUT',headers:{'X-Cast-Key':s.key},
+   body:encodeCast(canvas,edge),redirect:'error',signal:AbortSignal.timeout(6000)});
+  if(!res.ok)throw Error();
+  if(current===s){
+   hint.textContent='正在投屏，请在 AutoBackup 中点击「观看投屏」。';
+   s.timer=setTimeout(()=>publish(s),80);
+  }
+ }catch{if(current===s)stopCast('投屏已结束或连接中断，请重试。')}
+}
+castButton.onclick=async()=>{
+ if(current)return;
+ const s=current={};castButton.disabled=true;
+ try{
+  if(!direct){
+   const res=await request('cast',{method:'POST'});
+   const blob=await res.blob();
+   if(current!==s)return;
+   const url=URL.createObjectURL(blob);
+   const a=document.createElement('a');a.href=url;a.download='AutoBackup-Cast.html';a.click();
+   setTimeout(()=>URL.revokeObjectURL(url),30000);
+   stopCast('打开下载的 AutoBackup-Cast.html → 选择画面并投屏。请允许弹窗并保留连接窗口。');
+   return;
+  }
+  const stream=await navigator.mediaDevices.getDisplayMedia({video:{frameRate:{ideal:12,max:15}},audio:false});
+  if(current!==s){stream.getTracks().forEach(track=>track.stop());return}
+  s.stream=stream;endCast.hidden=false;
+  stream.getVideoTracks()[0].onended=()=>{if(current===s)stopCast('投屏已结束')};
+  s.video=document.createElement('video');s.video.muted=true;s.video.playsInline=true;s.video.srcObject=stream;
+  s.canvas=document.createElement('canvas');
+  await s.video.play();
+  if(current!==s)return;
+  const res=await request('cast',{method:'POST',headers:{Accept:'application/json'},signal:AbortSignal.timeout(6000)});
+  s.key=await res.json();
+  await publish(s);
+ }catch(e){if(current===s)stopCast(e.name==='NotAllowedError'?'已取消屏幕共享。':e.message||'无法发起投屏')}
+};
+if(location.hash==='#cast-relay' && window.opener){
+ login.hidden=true;
+ statusLine.textContent='已连接，请回到投屏页选择画面。投屏期间请保留此窗口。';
+ window.addEventListener('message',async e=>{
+  if(e.source!==window.opener || e.origin!=='null' || !/^[a-f0-9]{32}$/.test(e.data?.key) || typeof e.data.jpeg!=='string')return;
+  const {key,jpeg}=e.data;
+  try{
+   const response=await fetch('/room/cast',{method:'PUT',headers:{'X-Cast-Key':key},body:jpeg,redirect:'error',signal:AbortSignal.timeout(6000)});
+   if(!response.ok)throw Error();
+   if(!jpeg)window.close();
+   else window.opener.postMessage('next','*');
+  }catch{window.opener?.postMessage('failed','*')}
+ });
+ window.opener.postMessage('ready','*');
+}else connectFromLink();
+</script></html>

@@ -1,0 +1,76 @@
+[package]
+name = "autobackup"
+version = "1.0.0"
+description = "Photo backup for Baidu Netdisk"
+edition = "2024"
+publish = false
+
+[lib]
+name = "autobackup_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+librqbit = { version = "=8.1.1", default-features = false, features = ["rust-tls", "disable-upload"] }
+ring = "0.17"
+baidu-netdisk = { path = "../crates/baidu-netdisk" }
+backup-storage = { path = "../crates/backup-storage" }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
+tempfile = "3"
+percent-encoding = "2"
+sha2 = "0.10"
+autobackup-lan = { path = "../crates/lan-transfer" }
+tokio = { version = "1", features = ["sync", "time", "macros", "rt"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tauri-plugin-opener = "2"
+url = "2"
+uuid = { version = "1", features = ["v4"] }
+tauri = { version = "2", features = [] }
+
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = 3
+panic = "abort"
+strip = true
+
+[target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
+zip = { version = "4.6", default-features = false, features = ["deflate"] }
+
+[target.'cfg(any(target_os = "android", target_os = "ios"))'.dependencies]
+tauri-plugin-autobackup-permissions = { path = "../crates/mobile-permissions" }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_System_Registry", "Win32_System_Threading", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+keyring = { version = "3.6.3", features = ["windows-native"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+keyring = { version = "3.6.3", features = ["apple-native"] }
+objc2 = "0.6.5"
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["CFMachPort", "CFRunLoop"] }
+objc2-core-graphics = { version = "0.3.2", default-features = false, features = ["CGError", "CGEvent", "CGEventTypes", "CGRemoteOperation", "libc"] }
+objc2-app-kit = { version = "0.3.2", default-features = false, features = [
+    "NSPanel", "NSWindow", "NSResponder", "NSView", "NSEvent", "NSColor", "NSCursor",
+    "NSScreen", "NSGraphics", "NSApplication", "NSText", "NSTextView", "NSTextInputClient",
+    "objc2-core-foundation", "objc2-core-graphics",
+] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = [
+    "NSProcessInfo", "NSTimer", "NSRunLoop", "NSDate",
+    "NSString", "NSGeometry", "NSThread", "NSObject", "NSObjCRuntime", "NSArray", "NSEnumerator",
+] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+keyring = { version = "3.6.3", features = ["sync-secret-service", "crypto-rust", "vendored"] }
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.21.1"
+
+[target.'cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))'.dependencies]
+enigo = { version = "0.3", default-features = false, features = ["x11rb"] }
+arboard = { version = "3.6", default-features = false }
+
+[dev-dependencies]
+zip = { version = "4.6", default-features = false, features = ["deflate"] }

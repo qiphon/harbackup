@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>AutoBackup · 浏览器投屏</title>
+<style>
+body{background:#101113;color:#fafafa;font:16px/1.6 system-ui;margin:8vh auto;padding:16px;max-width:560px}
+button{padding:12px 18px;border:0;border-radius:12px;font:inherit;background:#84dfc1;cursor:pointer}button:disabled{opacity:.45}
+video{display:block;width:100%;max-height:48vh;margin-top:16px;border-radius:12px}
+</style>
+<h1>投屏到 __HOST__</h1>
+<p>仅在可信内网使用，画面未经加密。无需再次输入访问码。请选择要分享的画面，允许弹窗并保留连接窗口。请勿分享此文件。</p>
+<label id="qualityLabel">发送画质（长边上限） <select id="castQuality" style="font:inherit;padding:6px"><option value="960">流畅 · 960 px</option><option value="1440" selected>高清 · 1440 px</option><option value="1920">超清 · 1920 px</option><option value="2560">2K · 2560 px</option></select></label>
+<button id="connect" hidden>允许弹窗后继续连接</button> <button id="share">选择画面并投屏</button> <button id="stop" disabled>停止投屏</button>
+<p role="status"></p><video muted playsinline></video>
+<script>
+function encodeCast(canvas,edge){
+ for(const q of [edge===960?0.65:edge>=1920?0.9:0.8,0.45,0.2,0.09]){
+  const data=canvas.toDataURL('image/jpeg',q).split(',')[1];
+  if(data.length<=800000)return data;
+ }
+ throw Error('投屏画面过大');
+}
+const host='http://__HOST__',key='__KEY__',find=s=>document.querySelector(s);
+const video=find('video'),connect=find('#connect'),share=find('#share'),stop=find('#stop'),note=find('p[role]');
+const canvas=document.createElement('canvas'),ctx=canvas.getContext('2d');
+let ready=false,playing=false,relay,stream,timer,watchdog,ended=false;
+function send(jpeg){relay?.postMessage({key,jpeg},host)}
+function finish(message){
+ if(ended)return;
+ ended=true;clearTimeout(timer);clearTimeout(watchdog);
+ stream?.getTracks().forEach(t=>t.stop());video.srcObject=null;
+ share.disabled=stop.disabled=connect.disabled=true;note.textContent=message;
+ send('');
+}
+function timeout(){clearTimeout(watchdog);watchdog=setTimeout(()=>finish('连接中断，请重新下载投屏页。'),9000)}
+function frame(){
+ if(ended || !stream)return;
+ const w=video.videoWidth,h=video.videoHeight;
+ if(!w||!h){timer=setTimeout(frame,100);return}
+ const edge=Number(document.querySelector('#castQuality').value);
+ const scale=Math.min(1,edge/Math.max(w,h));
+ const width=Math.round(w*scale),height=Math.round(h*scale);
+ if(canvas.width!==width||canvas.height!==height){canvas.width=width;canvas.height=height}
+ ctx.drawImage(video,0,0,width,height);
+ send(encodeCast(canvas,edge));
+}
+if(!window.isSecureContext || !navigator.mediaDevices?.getDisplayMedia){
+ share.disabled=connect.disabled=true;note.textContent='请用支持屏幕共享的桌面浏览器打开本地文件。';
+}
+connect.onclick=()=>{
+ relay=window.open(host+'/#cast-relay','_blank','popup,width=440,height=260');
+ if(!relay){connect.hidden=false;note.textContent='请允许弹窗后继续连接，或停止投屏。';return}
+ connect.hidden=true;
+ connect.disabled=true;note.textContent='正在连接…';timeout();
+};
+window.addEventListener('message',e=>{
+ if(ended||e.source!==relay||e.origin!==host)return;
+ if(e.data==='ready'&&!ready&&!ended){ready=true;clearTimeout(watchdog);if(playing){timeout();frame()}}
+ if(e.data==='next'&&stream){timeout();clearTimeout(timer);timer=setTimeout(frame,80);note.textContent='正在投屏 · 仅画面'}
+ if(e.data==='failed')finish('设备拒绝或连接过期，请重新下载投屏页。');
+});
+share.onclick=async()=>{
+ share.disabled=true;
+ try{
+  const selection=navigator.mediaDevices.getDisplayMedia({video:{frameRate:{ideal:12,max:15}},audio:false});
+  if(!relay||relay.closed){ready=false;connect.disabled=false;connect.onclick()}
+  stream=await selection;
+  if(ended||relay?.closed){stream.getTracks().forEach(t=>t.stop());finish('连接窗口已关闭');return}
+  stream.getVideoTracks()[0].onended=()=>finish('投屏已结束');
+  video.srcObject=stream;stop.disabled=false;await video.play();playing=true;
+  if(ready&&!ended){timeout();frame()}
+  else if(!relay)timeout();
+ }catch{
+  if(ended)return;
+  if(stream)finish('画面采集失败');
+  else {clearTimeout(watchdog);relay?.close();relay=null;connect.hidden=true;share.disabled=false;note.textContent='未授权屏幕共享，可重新选择。'}
+ }
+};
+stop.onclick=()=>finish('投屏已结束');
+window.addEventListener('pagehide',()=>finish('投屏已结束'));
+</script></html>

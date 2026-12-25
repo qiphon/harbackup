@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>UIFileSharingEnabled</key>
+    <true/>
+    <key>LSSupportsOpeningDocumentsInPlace</key>
+    <true/>
+    <key>NSBonjourServices</key>
+    <array><string>_autobackup._tcp</string></array>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>AutoBackup uses your local network to transfer files directly between your devices.</string>
+    <key>NSCameraUsageDescription</key>
+    <string>使用相机扫描二维码，在应用内浏览器中打开网址。</string>
+    <key>NSPhotoLibraryUsageDescription</key>
+    <string>AutoBackup needs access to the photos and videos you choose to back up to Baidu Netdisk.</string>
+</dict>
+</plist>

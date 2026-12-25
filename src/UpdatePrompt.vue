@@ -1,0 +1,264 @@
+<script setup lang="ts">
+import FeaturePanel from "./FeaturePanel.vue";
+import { RefreshCw } from "@lucide/vue";
+import { invoke, record } from "./diagnostics";
+import { computed, onMounted, onUnmounted, ref, watch } from "vue";
+
+type Progress = { route?: string; active?: number; networkBytes?: number; reused?: number; phase?: string; downloaded?: number; message?: string };
+type Update = Progress & { name?: string; tag: string; build: string; size: number };
+const update = ref<Update>();
+const macUpdate = computed(() => update.value?.name?.endsWith(".app.zip"));
+const downloading = ref(false);
+const message = ref("");
+const received = ref(0);
+const reused = ref(0);
+const route = ref("");
+const active = ref<number>();
+const rate = ref(0);
+let sample: { at: number; bytes: number } | undefined;
+
+function measure(status: Progress) {
+  route.value = status.route ?? "";
+  active.value = status.active;
+  const bytes = status.networkBytes ?? status.downloaded;
+  const at = performance.now();
+  rate.value = sample && bytes != null && at > sample.at
+    ? Math.max(0, (bytes - sample.bytes) * 1000 / (at - sample.at)) : 0;
+  sample = bytes == null ? undefined : { at, bytes };
+}
+const background = ref(false);
+const percent = computed(() => update.value?.size
+  ? Math.min(100, Math.floor(received.value * 100 / update.value.size)) : 0);
+const mb = (bytes: number) => (bytes / 1048576).toFixed(1);
+let timer: ReturnType<typeof setInterval> | undefined;
+const resetting = ref(false);
+const finishing = ref(false);
+const resetNeeded = ref(false);
+const checkFailed = ref(false);
+let polling: number | undefined;
+let session = 0;
+
+function stop() {
+  session++;
+  clearInterval(timer);
+  downloading.value = false;
+  background.value = false;
+}
+
+function watchProgress() {
+  measure({});
+  downloading.value = true;
+  timer = setInterval(poll, 750);
+}
+
+async function poll() {
+  if (!downloading.value || polling === session || document.visibilityState === "hidden") return;
+  const current = session;
+  polling = current;
+  try {
+    const status = await invoke<Progress>("update_progress");
+    if (current !== session || !update.value) return;
+    if (!status?.phase || status.phase === "failed") {
+      message.value = status?.message || "下载任务已结束，请重新检查升级。";
+      stop();
+      return;
+    }
+    measure(status);
+    reused.value = status.reused ?? 0;
+    received.value = Math.max(0, Math.min(update.value.size, status.downloaded ?? 0));
+    message.value = status.phase === "paused" ? "系统已暂停，等待网络恢复或重试…"
+      : status.phase === "pending" ? "等待系统开始下载…" : "";
+    if (status.phase === "ready" && !document.hidden) {
+      if (status.reused != null) record("update_progress", status.reused > 0 ? "reuse" : "full");
+      received.value = update.value.size;
+      message.value = "正在校验安装包…";
+      finishing.value = true;
+      const result = await invoke<string>("finish_update");
+      finishing.value = false;
+      if (result === "deferred") {
+        message.value = "已下载，等待返回应用安装。";
+        return;
+      }
+      message.value = result;
+      stop();
+    }
+  } catch (error) {
+    if (current !== session) return;
+    finishing.value = false;
+    resetNeeded.value = background.value;
+    message.value = String(error);
+    if (background.value) stop();
+  } finally {
+    if (polling === current) polling = undefined;
+  }
+}
+
+onMounted(() => document.addEventListener("visibilitychange", poll));
+onUnmounted(() => {
+  stop();
+  document.removeEventListener("visibilitychange", poll);
+});
+
+const props = defineProps<{ expanded?: boolean }>();
+const emit = defineEmits<{ close: [] }>();
+const info = ref<{ version: string; number?: string; supported: boolean; canReset?: boolean; actionsChannel?: boolean }>();
+const checking = ref(false);
+const channelKey = "autobackup.update-channel";
+const savedChannel = localStorage.getItem(channelKey) ?? localStorage.getItem("autobackup.android.update-channel");
+const channel = ref(savedChannel === "actions" ? "actions" : "release");
+function changeChannel(event: Event) {
+  const selected = (event.target as HTMLSelectElement).value;
+  if (checking.value || downloading.value || resetting.value || finishing.value) return;
+  channel.value = selected;
+  localStorage.setItem(channelKey, selected);
+  void check();
+}
+const dismissed = ref(false);
+
+watch(() => props.expanded, async expanded => {
+  if (!expanded || info.value) return;
+  try {
+    info.value = await invoke("update_info");
+  } catch {
+    message.value = "无法读取当前版本。";
+  }
+}, { immediate: true });
+
+async function resetUpdate() {
+  if (resetting.value || finishing.value || checking.value) return;
+  resetting.value = true;
+  stop();
+  try {
+    await invoke("reset_update");
+    update.value = undefined;
+    received.value = reused.value = 0;
+    resetNeeded.value = false;
+    checkFailed.value = false;
+    message.value = "升级已重置，请重新检查升级。";
+  } catch (error) {
+    resetNeeded.value = true;
+    message.value = String(error);
+  } finally {
+    resetting.value = false;
+  }
+}
+
+async function check() {
+  if (checking.value || downloading.value) return;
+  checking.value = true;
+  update.value = undefined;
+  message.value = "正在检查更新…";
+  try {
+    update.value = channel.value === "actions"
+      ? await invoke<Update | undefined>("check_update", { actions: true })
+      : await invoke<Update | undefined>("check_update");
+    resetNeeded.value = false;
+    checkFailed.value = false;
+    dismissed.value = false;
+    if (update.value?.phase) {
+      background.value = true;
+      reused.value = update.value.reused ?? 0;
+      received.value = Math.max(0, update.value.downloaded ?? 0);
+      if (update.value.phase === "failed") {
+        message.value = update.value.message || "下载失败，请重新检查升级。";
+        resetNeeded.value = true;
+        update.value = undefined;
+        background.value = false;
+        return;
+      }
+      watchProgress();
+    }
+    message.value = update.value ? "" : "未发现可用更新。";
+  } catch (error) {
+    checkFailed.value = true;
+    message.value = typeof error === "string" ? error : "检查失败，请稍后重试。";
+  } finally {
+    checking.value = false;
+  }
+}
+
+onMounted(check);
+
+function later() {
+  dismissed.value = true;
+  emit("close");
+}
+
+async function install() {
+  if (update.value?.phase) { await check(); return; }
+  if (!update.value || downloading.value || checking.value) return;
+  received.value = 0;
+  watchProgress();
+  message.value = "";
+  try {
+    const result = await invoke<string>("install_update", { build: update.value.build });
+    if (result === "queued") {
+      background.value = true;
+      return;
+    }
+    message.value = result;
+  } catch (error) {
+    message.value = String(error);
+  }
+  stop();
+}
+</script>
+
+<template>
+  <aside v-if="expanded || (update && !dismissed)" id="update-settings" class="update" aria-live="polite">
+    <FeaturePanel name="updates" label="软件更新" :icon="RefreshCw" :bare="!expanded"
+      :pinned="!!update && !dismissed || downloading || resetting || finishing"
+      :note="info ? 'v' + info.version : ''" hint="升级通道与版本检查" collapsed>
+      <template v-if="expanded">
+        <p v-if="info">当前版本 v{{ info.version }}{{ info.number ? ' · 构建 #' + info.number : '' }}</p>
+        <p v-if="info?.supported === false">当前平台暂不支持应用内升级。</p>
+        <template v-if="info?.actionsChannel && info.supported">
+          <label for="update-channel">升级通道</label>
+          <select id="update-channel" :value="channel"
+            :disabled="checking || downloading || resetting || finishing" @change="changeChannel">
+            <option value="release">Release（默认）</option>
+            <option value="actions">Actions（最新构建）</option>
+          </select>
+          <small>{{ channel === "actions"
+            ? "通过 nightly.link 下载当前分支的完整构建包，其他平台可能尚未通过测试。"
+            : "从 GitHub Release 下载已发布的安装包。" }}</small>
+        </template>
+        <button class="primary check-upgrade" :disabled="checking || downloading || resetting || info?.supported === false" @click="check">检查升级</button>
+      </template>
+      <template v-if="update">
+        <strong>发现新版 {{ update.tag }}</strong>
+        <section v-if="downloading" class="download-progress">
+          <small v-if="reused">增量更新 · 复用 {{ mb(reused) }} MB，本次需下载 {{ mb(update.size - reused) }} MB</small>
+          <div><strong>{{ percent }}%</strong><span>{{ mb(received) }} / {{ mb(update.size) }} MB</span></div>
+          <small v-if="route">下载线路 · {{ route }}</small>
+          <small v-if="active != null || rate">
+            {{ rate >= 1048576 ? mb(rate) + ' MB/s' : Math.round(rate / 1024) + ' KB/s' }}
+            · {{ active == null ? '系统下载' : active + ' 路并发' }}
+            <template v-if="!update.tag.startsWith('Actions #')">· 复用率 {{ (100 * reused / update.size).toFixed(1) }}%</template>
+          </small>
+          <progress :value="received" :max="update.size" aria-label="升级包下载进度" />
+          <small v-if="background">系统可在后台继续下载，返回应用后确认安装。</small>
+        </section>
+        <p v-else>{{ mb(update.size) }} MB · {{ macUpdate ? "校验通过后将自动安装并重启 AutoBackup，请先保存工作。" : "下载并校验后将打开安装包。" }}</p>
+      </template>
+      <p role="status" style="overflow-wrap: anywhere" v-if="message && info?.supported !== false">{{ message }}</p>
+      <button v-if="background || resetNeeded || resetting || (expanded && info?.canReset && checkFailed)"
+        class="secondary" :disabled="checking || resetting || finishing" @click="resetUpdate">
+        {{ resetting ? "正在重置…" : "重置升级" }}
+      </button>
+      <div v-if="update && !downloading && !resetting">
+        <button class="secondary" :disabled="downloading || checking" @click="later">稍后</button>
+        <button class="primary" :disabled="downloading || checking" @click="install">
+          {{ update.phase ? "重新检查升级" : macUpdate ? "升级并重启" : "下载并升级" }}
+        </button>
+      </div>
+    </FeaturePanel>
+  </aside>
+</template>
+
+<style scoped>
+.update { margin-bottom: 14px; }
+.update div { display: flex; justify-content: flex-end; flex-wrap: wrap; gap: 10px; }
+.update .download-progress div { justify-content: space-between; font-variant-numeric: tabular-nums; }
+progress { margin-block: 10px; }
+</style>

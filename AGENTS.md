@@ -1,0 +1,13 @@
+# HarBackup 仓库协作
+
+修改共享界面或鸿蒙适配时，补充对应的回归测试。运行 `npm test`、`HARMONY_BUILD=1 npm run build -- --base ./` 和 `node harmony/bundle.mjs`。使用 DevEco 的 hvigorw 验证 HAP。推送后检查本仓库 harmony.yml 对应提交的测试和打包结果。
+
+## 界面开发
+
+所有页面、组件和样式修改先阅读 [shadcn-ui](.agents/skills/shadcn-ui/SKILL.md)。项目使用 Vue 3，沿用现有原生控件与 Lucide 图标，在 src/theme.css 中维护语义颜色、控件和焦点样式。页面布局写在各 Vue 文件中。检查浅色、暗色、手机窄屏与键盘操作。
+
+技能来自 [google-labs-code/stitch-skills](https://github.com/google-labs-code/stitch-skills/tree/953d8f86cb1d19517afc93350e376b56778ee73e/plugins/stitch-build/skills/shadcn-ui)，按 Apache-2.0 分发。目录中的 React 示例仅作参考。
+
+## 设备验证码授权
+
+所有涉及百度网盘、OneDrive 或类似验证码授权的入口，先阅读并遵循 [设备验证码授权交互规范](.agents/skills/autobackup-device-auth/SKILL.md)：先提示复制验证码，再打开应用内浏览器，授权后返回原页面并继续原有授权流程。

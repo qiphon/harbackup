@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_name">"AutoBackup"</string>
+    <string name="main_activity_title">"AutoBackup"</string>
+</resources>

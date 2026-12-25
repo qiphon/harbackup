@@ -1,0 +1,126 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>局域网互传 · AutoBackup</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#edf3ee;color:#132a25;font:16px system-ui,sans-serif;padding:24px}main{max-width:540px;margin:32px auto;padding:clamp(20px,5vw,36px);background:#fff;border-radius:22px}h1{margin:0}p{color:#52685f;line-height:1.6}input,button,progress{width:100%;margin:8px 0;font:inherit}input{padding:12px;background:#f4f8f5;border:1px solid #bfd2c6;border-radius:10px}button{min-height:48px;border:0;border-radius:10px;background:#125440;color:white;font-weight:650;cursor:pointer}button:disabled{opacity:.6}li{overflow-wrap:anywhere;margin:6px 0}
+ul{padding:0}ul:empty{display:none}li{display:flex;align-items:center;gap:12px}
+.thumb{flex:none;width:64px;height:64px;padding:0;margin:0;overflow:hidden;background:#0001}
+.thumb img{display:block;width:100%;height:100%;object-fit:cover}
+dialog{width:fit-content;max-width:94vw;padding:12px;color:inherit;background:white;border:none;border-radius:16px}
+dialog:not([open]){display:none}dialog::backdrop{background:#000b}dialog img{display:block;max-width:100%;max-height:70vh;margin:auto}
+button:focus-visible,input:focus-visible{outline:3px solid #12664b;outline-offset:3px}
+@media(prefers-color-scheme:dark){
+  body{background:#111b17;color:#edf3ee}main,dialog{background:#1b2c25}p{color:#c9dcd2}
+  input{background:#132a25;color:inherit;border-color:#52685f}button{background:#86dabb;color:#132a25}.thumb{background:#fff1;color:inherit}
+  button:focus-visible,input:focus-visible{outline-color:#86dabb}
+}
+</style>
+<main>
+<h1>发送文件</h1>
+<p>文件会直接发送到开启接收的 AutoBackup 设备。发送期间请保持此页面打开。</p>
+<form>
+<label for="files">选择照片、视频或其他文件</label>
+<input type="file" id="files" multiple required>
+<ul id="selection" aria-label="待发送文件"></ul>
+<button>发送到接收设备</button>
+</form>
+<p id="status" role="status"></p><progress hidden max="100"></progress>
+<ul id="history" aria-label="本次发送记录"></ul>
+</main>
+<dialog aria-label="图片预览">
+  <img alt="">
+  <button type="button">关闭预览</button>
+</dialog>
+<script>
+const form = document.querySelector("form");
+const input = document.querySelector("input");
+const button = document.querySelector("button");
+const status = document.querySelector("#status");
+const selection = document.querySelector("#selection");
+const list = document.querySelector("#history");
+const progress = document.querySelector("progress");
+if (new URLSearchParams(location.search).get("images") === "1") input.accept = "image/*";
+
+const viewer = document.querySelector("dialog");
+const photo = viewer.querySelector("img");
+viewer.querySelector("button").onclick = () => viewer.close();
+viewer.onclose = () => { if (!viewer.open) photo.removeAttribute("src"); };
+photo.onerror = () => viewer.close();
+
+function release(image) {
+  const url = image.getAttribute("src");
+  if (!url) return;
+  if (viewer.open && photo.src === url) viewer.close();
+  image.removeAttribute("src");
+  URL.revokeObjectURL(url);
+}
+
+function fileRow(file) {
+  const row = document.createElement("li");
+  row.textContent = file.name;
+  if (!file.size || file.size > 20 * 1024 * 1024 ||
+      !/\.(png|jpe?g|webp|gif|bmp|avif)$/i.test(file.name.trimEnd())) return row;
+  let url;
+  try { url = URL.createObjectURL(file); } catch { return row; }
+  const thumb = document.createElement("button");
+  thumb.className = "thumb";
+  thumb.type = "button";
+  thumb.disabled = !viewer.showModal;
+  thumb.setAttribute("aria-label", "预览 " + file.name);
+  thumb.onclick = () => {
+    photo.alt = file.name;
+    photo.src = url;
+    viewer.showModal();
+  };
+  const image = document.createElement("img");
+  image.alt = "";
+  image.loading = "lazy";
+  image.onerror = () => { release(image); thumb.remove(); };
+  image.src = url;
+  thumb.append(image);
+  row.prepend(thumb);
+  return row;
+}
+
+input.onchange = () => {
+  selection.querySelectorAll("img").forEach(release);
+  selection.replaceChildren(...Array.from(input.files, fileRow));
+};
+window.addEventListener("pagehide", event => {
+  if (!event.persisted) document.querySelectorAll(".thumb img").forEach(release);
+});
+
+function send(file) {
+  return new Promise(resolve => {
+    const request = new XMLHttpRequest();
+    request.open("PUT", location.pathname + "/files/" + encodeURIComponent(file.name));
+    request.upload.onprogress = event => {
+      if (event.lengthComputable) progress.value = event.loaded / event.total * 100;
+    };
+    request.onload = () => resolve(request.status === 201 ? "已送达" : request.responseText || "发送失败");
+    request.onerror = () => resolve("连接已断开，可重新选择文件发送");
+    request.send(file);
+  });
+}
+
+form.onsubmit = async event => {
+  event.preventDefault();
+  const files = Array.from(input.files);
+  button.disabled = input.disabled = true;
+  progress.hidden = false;
+  for (const [index, file] of files.entries()) {
+    progress.value = 0;
+    status.textContent = `正在发送 ${index + 1} / ${files.length}`;
+    const row = selection.firstElementChild || fileRow(file);
+    row.append(" · " + await send(file));
+    list.prepend(row);
+  }
+  progress.hidden = true;
+  status.textContent = "本次发送已结束";
+  button.disabled = input.disabled = false;
+  input.value = "";
+};
+</script>
+</html>
