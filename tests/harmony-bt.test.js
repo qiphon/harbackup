@@ -1,0 +1,86 @@
+import { expect, it, vi } from 'vitest'
+import { bytesToHex, concatBytes as join } from '@noble/hashes/utils'
+import { sha1 } from '@noble/hashes/legacy'
+import { base64, binary, parse, part, source, transfer } from '../harmony/btProtocol.mjs'
+import { createDownloads } from '../harmony/bt.mjs'
+
+const enc=s=>new TextEncoder().encode(s)
+const int=n=>Uint8Array.of(n>>>24,n>>>16,n>>>8,n)
+const msg=(type,...data)=>{const bytes=join(Uint8Array.of(type),...data);return join(int(bytes.length),bytes)}
+const payload=enc('hello')
+const info=join(enc('d6:lengthi5e4:name5:a.txt12:piece lengthi5e6:pieces20:'),sha1(payload),enc('e'))
+const tracker='https://example.org/announce'
+const seed=join(enc('d8:announce'+tracker.length+':'+tracker+'4:info'),info,enc('e'))
+const magnet='magnet:?xt=urn:btih:'+bytesToHex(sha1(info))+'&x.pe=1.2.3.4:7000'
+
+function simulator(corrupt=false) {
+  const peers=base64(join(enc('d5:peers6:'),Uint8Array.of(1,2,3,4,27,88),enc('e')))
+  const files=new Map(), queue=[]
+  const native=vi.fn(async (action,a)=>{
+    if(action==='btFile') {
+      if(a.op==='write') {files.set(a.kind,binary(a.data));return true}
+      if(a.op==='read') return base64(files.get(a.kind).subarray(a.offset,a.offset+a.size))
+      if(a.op==='delete') files.clear()
+      return true
+    }
+    if (a.op==='tracker') return peers
+    if (a.op==='send') {
+      const bytes=binary(a.data)
+      if (bytes[0]===19) {
+        queue.push(bytes.slice(0,10),join(bytes.slice(10),msg(1)))
+      } else if (bytes[4]===20 && bytes[5]===0) {
+        queue.push(msg(20,Uint8Array.of(0),enc('d1:md11:ut_metadatai3ee13:metadata_sizei'+info.length+'ee')))
+      } else if (bytes[4]===20 && bytes[5]===3) {
+        queue.push(msg(20,Uint8Array.of(1),enc('d8:msg_typei1e5:piecei0ee'),info))
+      } else if (bytes[4]===6) {
+        queue.push(msg(7,int(0),int(0),corrupt?enc('HELLO'):payload))
+      }
+    }
+    if(a.op==='read') {
+      if(!queue.length) throw Error('no response')
+      return base64(queue.shift())
+    }
+    return true
+  })
+  return {native,files}
+}
+
+it('keeps exact info hashes and bounds metadata and path components',()=>{
+  expect(source(seed).key).toBe(bytesToHex(sha1(info)))
+  expect(source(magnet).peers).toEqual([{ip:'1.2.3.4',port:7000}])
+  for (const bad of ['i-0e','d1:ai0e1:ai1ee','5:x','l'.repeat(100)+'e'.repeat(100)]) expect(()=>parse(enc(bad))).toThrow()
+  for(const bad of ['..','/x','a\\b','a\0b','x.']) expect(()=>part(bad)).toThrow()
+  expect(()=>source(magnet.split('&')[0])).toThrow()
+})
+
+it.each([seed,magnet].map(input=>({input})))('accepts fragmented handshakes, verifies metadata and saves only completed pieces',async({input})=>{
+  const {native}=simulator()
+  const src=source(input), task={done:0,total:src.meta?.total||0}
+  const chunks=[]
+  await transfer((op,a)=>native('torrent',{op,...a}),src,task,async bytes=>{
+    task.done+=bytes.length;chunks.push(bytes)
+  },()=>true)
+  expect(chunks).toEqual([payload])
+  expect(src.meta.name).toBe('a.txt')
+  expect(task.total).toBe(5)
+  expect(native.mock.calls.at(-1)[1].op).toBe('close')
+})
+it('rejects corrupt peer data before writing it',async()=>{
+  const {native}=simulator(true), write=vi.fn()
+  await expect(transfer((op,a)=>native('torrent',{op,...a}),source(seed),{done:0,total:5},write,()=>true)).rejects.toBeTruthy()
+  expect(write).not.toHaveBeenCalled()
+})
+it('keeps a private seed, restores completed tasks, exports and removes the data',async()=>{
+  const {native,files}=simulator(), values=new Map()
+  const storage={getItem:k=>values.get(k),setItem:(k,v)=>values.set(k,v)}
+  const command=createDownloads(native,storage)
+  await command({action:'add',bytes:Array.from(seed),folder:'Demo'})
+  await vi.waitFor(async()=>expect((await command({action:'list'}))[0].finished).toBe(true))
+  expect(files.get('data')).toEqual(payload)
+  const again=createDownloads(native,storage)
+  expect(JSON.stringify([...values])).not.toContain('example.org')
+  await again({action:'export',id:1})
+  expect(native).toHaveBeenCalledWith('btFile',expect.objectContaining({op:'export',name:'Demo-a.txt',size:5}))
+  expect(await again({action:'delete',id:1})).toEqual([])
+  expect(files.size).toBe(0)
+})

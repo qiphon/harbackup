@@ -1,3 +1,4 @@
+import { createDownloads } from './bt.mjs'
 import { createUploader } from './backupUpload.mjs'
 import { createCloudTargets } from './cloud.mjs'
 import { createUpdates } from './update.mjs'
@@ -45,6 +46,7 @@ export function createCommands(native, storage = globalThis.localStorage) {
   const devices=()=>knownDevices(JSON.parse(storage.getItem('lan.known')||'[]'))
   const upload = createUploader(native, json, () => account, () => generation)
   const cloud = createCloudTargets(native, storage, () => account, upload)
+  const downloads = createDownloads(native,storage)
   const updates = createUpdates(native)
   const scheduler = createScheduler(native, storage, invoke, cloud.sync)
   let loading, refresh
@@ -120,7 +122,7 @@ export function createCommands(native, storage = globalThis.localStorage) {
     if (lan.handles(command)) return lan.invoke(command, a, guard)
     switch(command) {
       case 'cloud_targets': return cloud.manage(a.request)
-      case 'screen_platform': return 'harmonyos'
+      case 'bt_tasks': return downloads(a)
       case 'update_info': return updates.info()
       case 'check_update': return updates.check(a.actions)
       case 'install_update': return updates.save(a.build)

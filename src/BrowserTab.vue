@@ -202,7 +202,6 @@ async function openFolder() {
 async function open(resume = false) {
   if (opening.value || uaError.value || !address.value.trim()) return;
   if (/^magnet:\?/i.test(address.value.trim())) {
-    if (harmony) { error.value = "鸿蒙版暂不支持磁力链接。"; return; }
     torrents.value?.prepare(address.value.trim());
     return;
   }
@@ -374,7 +373,7 @@ defineExpose({ openWindow, showTools, refreshHomeBookmarks });
               <button type="button" class="secondary cancel-download" :disabled="pendingActions.has(download.id)"
                 @click="changeDownload(download.id)">{{ pendingActions.has(download.id) ? "中断中…" : "中断下载" }}</button>
             </template>
-            <button v-if="!harmony && download.status === 'saved' && /\.torrent$/i.test(download.name)" type="button" class="secondary"
+            <button v-if="download.status === 'saved' && /\.torrent$/i.test(download.name)" type="button" class="secondary"
               @click="torrents?.prepare('', download.id, download.name)">创建 BT 任务</button>
             <small v-if="download.detail">{{ download.detail }}</small>
             <button v-if="download.status === 'failed' || download.status === 'cancelled'"
@@ -383,7 +382,7 @@ defineExpose({ openWindow, showTools, refreshHomeBookmarks });
           </li>
         </ul>
       </FeaturePanel>
-      <TorrentDownloads v-if="!harmony" ref="torrents" />
+      <TorrentDownloads ref="torrents" />
     </div>
   </main>
 </template>

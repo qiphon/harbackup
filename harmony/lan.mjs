@@ -1,8 +1,9 @@
+import { sendInput, cancelInput } from './lan-input.mjs'
 import { base64, createTransport, decode, encode, endpoint, token } from './lan-http.mjs'
 import { pairing, trusts, forget, validName, incoming, outgoing, openFrame, sealFrame } from './lan-pair.mjs'
 import { history, room, validFrame, imagePreview } from './lan-room.mjs'
 
-const commands=new Set(['lan_resume','lan_sharing_status','lan_sharing_start','lan_sharing_stop','lan_sharing_connect',
+const commands=new Set(['mouse_send','mouse_cancel','lan_resume','set_lan_resume','lan_sharing_status','lan_sharing_start','lan_sharing_stop','lan_sharing_connect',
   'lan_answer_pair','lan_sharing_disconnect','lan_sharing_clipboard','lan_sharing_files','lan_messages','lan_send_message',
   'disable_auto_pair','forget_lan_device','lan_status','lan_history','lan_download','lan_start','lan_stop','lan_image_preview',
   'peer_file_start','peer_file_chunk','peer_file_finish','browser_file_start','browser_file_chunk','browser_file_finish',
@@ -27,9 +28,32 @@ export function createLan(native,storage,devices,name){
     const list=await call('interfaces').catch(()=>[])
     return Array.isArray(list)?list:[]
   }
+  // Restored public devices are never sufficient to start a listener. Require a
+  // local opt-in, an enrolled peer and a matching adapter and subnet. Device
+  // identity is verified separately by the authenticated resume handshake.
+  function networkKey(adapter){
+    if(!adapter?.name) return null
+    const address=broadcast(adapter.ip,adapter.prefix)
+    return address?JSON.stringify([adapter.name,adapter.prefix,address]):null
+  }
+  function preference(){
+    return trusts(storage).length ? storage.getItem('lan.resume') : null
+  }
+  async function restore(){
+    if(current) return current.enabled?'active':'inactive'
+    const network=preference(),attempt=serial
+    if(!network) return 'inactive'
+    if(starting) return 'waiting'
+    const adapter=(await adapters()).find(row=>networkKey(row)===network)
+    if(attempt!==serial||preference()!==network) return current?.enabled?'active':'inactive'
+    if(!adapter) return 'waiting'
+    const s=await start(true,name(),adapter.ip,network)
+    return s?'active':'waiting'
+  }
   function peers(s){ return [...s.peers.values()] }
   function drop(s,p,pause){
     if(!p||s.peers.get(p.link)!==p) return
+    cancelInput(p)
     s.peers.delete(p.link)
     s.room.cancel(p)
     if(s.screen?.peer===p) s.screen=undefined
@@ -125,7 +149,7 @@ export function createLan(native,storage,devices,name){
       for(const ip of new Set(devices().map(d=>d.ip))) if(ip!==s.ip) announce(s,ip,probe)
     }
   }
-  async function start(enabled,username,localIp){
+  async function start(enabled,username,localIp,resuming){
     if(starting) throw '正在开启共享'
     if(!validName(username)) throw '请输入有效的用户名，最多 96 字节'
     if(current) await stop()
@@ -134,20 +158,24 @@ export function createLan(native,storage,devices,name){
     try{
       const list=await adapters()
       const adapter=localIp?list.find(row=>row.ip===localIp):list[0]
+      if(resuming && (resuming!==networkKey(adapter)||resuming!==preference()||attempt!==serial)) return
       if(!adapter||attempt!==serial) throw '请先连接局域网'
       const ip=adapter.ip
       endpoint(ip,45873)
       const {port,discovery}=await call('start',{ip})
-      if(attempt!==serial) throw '启动已取消'
+      if(attempt!==serial || (resuming&&preference()!==resuming)) throw '启动已取消'
       endpoint(ip,port)
-      const s={alive:true,enabled,ip,address:ip+':'+port,name:username,discovery,
+      const s={alive:true,enabled,ip,network:networkKey(adapter),address:ip+':'+port,name:username,discovery,
         code:token().slice(0,12),pin:token().slice(0,12),nearby:new Map(),peers:new Map(),clipboard:null,
         paused:new Set(),dialing:new Set(),tick:0,nextReply:0,broadcast:broadcast(ip,adapter.prefix),
         packet:encode(JSON.stringify({protocol,name:username,port}))}
       s.transport=createTransport(call,r=>route(s,r),r=>s.room.receive(r),(ip,data)=>receiveBeacon(s,ip,data))
       s.room=room(s,call,storage,s.transport,(grant,ip)=>find(s,grant,ip),log)
       s.pair=pairing(call,storage,s,s.transport.request,p=>remember(s,p))
-      if(enabled) storage.setItem('lan.name',username)
+      if(enabled) {
+        storage.setItem('lan.name',username)
+        if(preference()!==s.network) storage.removeItem('lan.resume')
+      }
       current=s
       s.transport.start(s)
       s.timer=setInterval(()=>update(s),5000)
@@ -168,6 +196,7 @@ export function createLan(native,storage,devices,name){
       s.decide?.(false,false)
       s.room.cancel()
       s.transport.stop()
+      for (const p of s.peers.values()) cancelInput(p)
       s.peers.clear()
     }
     await call('stop')
@@ -180,17 +209,23 @@ export function createLan(native,storage,devices,name){
     if(!s) return base
     return {...base,name:s.name,pin:s.pin,address:s.address,scanner:true,clipboard:s.clipboard,
       invitation:s.invitation,browser_code:s.code,browser_entries:s.room.entries.slice(),browser_cast:s.room.source(),
-      network_changed:!interfaces.some(i=>i.ip===s.ip),devices:[...s.nearby.values()].map(r=>r.device),
+      resume_available:!!s.network&&base.auto_paired.length>0,resume:!!s.network&&preference()===s.network,
+      network_changed:!interfaces.some(i=>i.ip===s.ip&&networkKey(i)===s.network),devices:[...s.nearby.values()].map(r=>r.device),
       connections:peers(s).map(({name,link})=>({name,link})),
       reconnecting:peers(s).filter(p=>p.missed>=2).map(p=>p.link)}
   }
   async function invoke(command,a={},options){
     const s=current
     switch(command){
-      case 'lan_resume': return s?.enabled?'active':'inactive'
+      case 'lan_resume': return restore()
+      case 'set_lan_resume':
+        if(a.enabled!==true){storage.removeItem('lan.resume');return}
+        if(!s?.enabled||!s.network||!trusts(storage).length) throw '请先在当前网络与设备开启自动配对'
+        storage.setItem('lan.resume',s.network)
+        return
       case 'lan_sharing_status': return snapshot()
       case 'lan_sharing_start': await start(true,a.name.trim(),a.localIp);return
-      case 'lan_sharing_stop': return stop()
+      case 'lan_sharing_stop': storage.removeItem('lan.resume');return stop()
       case 'screen_platform': return 'harmonyos'
       case 'screen_stop': if(s) s.screen=undefined;return
       case 'screen_active': return !!s?.screen
@@ -205,6 +240,7 @@ export function createLan(native,storage,devices,name){
       case 'disable_auto_pair':
       case 'forget_lan_device':
         await forget(call,storage,a.device)
+        if(!trusts(storage).length) storage.removeItem('lan.resume')
         if(command==='forget_lan_device') storage.setItem('lan.known',JSON.stringify(devices().filter(
           d=>d.name!==a.device.name||d.ip!==a.device.ip)))
         return
@@ -220,6 +256,8 @@ export function createLan(native,storage,devices,name){
     const peer=s.peers.get(a.link)
     if(a.link!==undefined&&!peer) throw '设备已断开'
     switch(command){
+      case 'mouse_send': return sendInput(s,peer,a)
+      case 'mouse_cancel': return cancelInput(peer)
       case 'lan_answer_pair': return s.pair.answer(a)
       case 'lan_sharing_connect': return s.pair.connect(a)
       case 'lan_sharing_disconnect':

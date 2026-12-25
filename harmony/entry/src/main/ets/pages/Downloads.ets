@@ -63,6 +63,18 @@ export class Downloads {
     });
   }
 
+  seed(id: string): string {
+    const job = this.jobs.get(id);
+    if (!job || job.progress.status !== 'saved' || !this.isSeed(job))
+      throw new Error('seed unavailable');
+    return job.path;
+  }
+
+  private isSeed(job: Job): boolean {
+    return /\.torrent$/i.test(job.progress.name) && job.progress.received > 0 &&
+      job.progress.received <= 4194304;
+  }
+
   list(): Progress[] {
     const records: Progress[] = [];
     this.jobs.forEach((job: Job) => { records.push(job.progress); });
@@ -109,7 +121,17 @@ export class Downloads {
       try { await fs.copyFile(job.path, output.fd); }
       finally { await fs.close(output); }
       job.progress.status = 'saved';
-      fs.unlink(job.path).catch(() => {});
+      if (!this.isSeed(job)) fs.unlink(job.path).catch(() => {});
+      else {
+        const seeds: Job[] = [];
+        this.jobs.forEach((item: Job) => {
+          if (item.progress.status === 'saved' && this.isSeed(item)) seeds.push(item);
+        });
+        for (const old of seeds.slice(0, -8)) {
+          this.jobs.delete(old.progress.id);
+          fs.unlink(old.path).catch(() => {});
+        }
+      }
     } catch {
       job.progress.status = 'failed';
       job.progress.detail = '保存文件失败，请重试。';

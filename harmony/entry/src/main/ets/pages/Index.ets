@@ -1,3 +1,5 @@
+import { Torrent } from './Torrent';
+import { TorrentFiles } from './TorrentFiles';
 import { cloudRequest, CloudArgs } from './Cloud';
 import { Lan } from './Lan';
 import { BackupSources } from './BackupSources';
@@ -38,6 +40,8 @@ function utf8(text: string): Uint8Array {
 }
 
 class Bridge {
+  private torrent: Torrent = new Torrent();
+  private torrentFiles: TorrentFiles;
   private backups: BackupSources;
   private updates: Updates;
   private lan: Lan;
@@ -51,6 +55,7 @@ class Bridge {
     this.lan = new Lan(controller, context);
     this.updates = new Updates(context);
     this.downloads = new Downloads(context);
+    this.torrentFiles = new TorrentFiles(context, this.downloads);
     this.openPage = openPage;
     this.controller = controller;
     this.context = context;
@@ -179,9 +184,11 @@ class Bridge {
     switch (action) {
       case 'updateVersion': return this.updates.version();
       case 'updateQuery': return this.updates.query(a.mode);
-      case 'saveUpdate': return this.updates.save(a);
+      case 'saveUpdate': return this.updates.save({ name: a.name, url: a.url, size: a.size, checksum: a.checksum });
       case 'updateProgress': return this.updates.progress;
       case 'cancelUpdate': return this.updates.cancel();
+      case 'torrent': return this.torrent.perform(a);
+      case 'btFile': return this.torrentFiles.perform(a);
       case 'lan': return this.lan.perform(a);
       case 'cloudRequest': return cloudRequest(a, a.index < 0 ? this.source(a.index) : '');
       case 'cloudKey':
@@ -281,8 +288,8 @@ struct Index {
   private pageWidth: number = 360;
   private pageHeight: number = 600;
 
-  private closePage(tools: boolean = false): void {
-    const address = tools ? this.browser.getUrl() : '';
+  private closePage(tools: boolean = false, magnet: string = ''): void {
+    const address = magnet || (tools ? this.browser.getUrl() : '');
     // Only clear the external, private session. The local app owns the normal profile.
     let cookies: string = 'unconfirmed';
     let storage: string = 'unconfirmed';
@@ -299,7 +306,7 @@ struct Index {
     this.menu = false;
     this.controller.runJavaScript("window.dispatchEvent(new CustomEvent('harmony-browser-cleanup',{detail:" +
       JSON.stringify([cookies, storage]) + "}))").catch(() => {});
-    if (/^https?:\/\//i.test(address)) {
+    if (magnet || /^https?:\/\//i.test(address)) {
       this.controller.runJavaScript("window.dispatchEvent(new CustomEvent('harmony-browser-tools',{detail:" +
         JSON.stringify(address) + "}))").catch(() => {});
     }
@@ -372,7 +379,12 @@ struct Index {
             })
             .onLoadIntercept((event) => {
               if (!event || !event.data.isMainFrame()) return false;
-              return !/^https?:\/\//i.test(event.data.getRequestUrl());
+              const url = event.data.getRequestUrl();
+              if (/^magnet:\?/i.test(url) && url.length <= 8192) {
+                this.closePage(false, url);
+                return true;
+              }
+              return !/^https?:\/\//i.test(url);
             })
           Button(this.loading ? '加载' : '•••', { type: ButtonType.Circle })
             .width(this.dotSize).height(this.dotSize).fontSize(13).backgroundColor(this.dotColor)

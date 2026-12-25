@@ -9,6 +9,8 @@ import { manualEndpoint, parsePairCode } from "./lanPairing";
 import BrowserFiles from "./BrowserFiles.vue";
 import BrowserCast from "./BrowserCast.vue";
 import ScreenCast from "./ScreenCast.vue";
+import HarmonyInput from "./HarmonyInput.vue";
+const harmony = String(import.meta.env.HARMONY) === "true";
 import MouseShare from "./MouseShare.vue";
 import type { InputPreferences } from "./sharedInput";
 import LanChat from "./LanChat.vue";
@@ -21,6 +23,7 @@ type Known = { name: string; ip: string };
 type Device = { name: string; ip: string; port: number };
 type Connection = { name: string; link: string };
 type Snapshot = {
+  resume_available?: boolean; resume?: boolean;
   browser_code?: string;
   browser_cast?: string;
   browser_entries?: {sender:string; text:string; file?: {id:string; name:string; bytes:number} | null}[];
@@ -53,7 +56,7 @@ const qrVisible = ref(false);
 let revision = 0;
 const pairingForm = ref<HTMLFormElement | null>(null);
 const peer = ref<Connection | null>(null);
-const inputSharing = ref<InstanceType<typeof MouseShare>>();
+const inputSharing = ref<{ panel?: HTMLElement; inUse: boolean }>();
 const text = ref("");
 const unread = ref(new Set<string>());
 function selectPeer(link: string) {
@@ -276,6 +279,13 @@ function saveName() {
   });
 }
 
+function changeStartup(event: Event) {
+  const target = event.target as HTMLInputElement;
+  const enabled = target.checked;
+  target.checked = !!snapshot.value?.resume;
+  void run(async () => { await invoke("set_lan_resume", { enabled }); });
+}
+
 function toggle() {
   void run(async () => {
     if (snapshot.value?.enabled) {
@@ -402,6 +412,10 @@ onUnmounted(() => clearInterval(timer));
           </button>
         </div>
         <small role="status">{{ syncStatus || "用户名会随配置备份到百度网盘。" }}</small>
+        <label v-if="harmony && snapshot?.resume_available">
+          <input type="checkbox" :checked="snapshot.resume" :disabled="busy" @change="changeStartup" />
+          下次打开应用时，在当前网络恢复共享并重连已授权设备
+        </label>
         <small v-if="resumeNotice && !snapshot?.enabled" role="status">{{ resumeNotice }}</small>
         <button v-if="waiting && !snapshot?.enabled" type="button" :disabled="busy" @click="cancelStartup">取消自动恢复</button>
       </form>
@@ -587,7 +601,9 @@ onUnmounted(() => clearInterval(timer));
       </FeaturePanel>
       <!-- Re-pairing can replace the session link between polls, clearing the
            chat selection even though there are still connected devices. -->
-      <MouseShare v-if="snapshot.connections.length" ref="inputSharing" :peers="snapshot.connections"
+      <HarmonyInput v-if="harmony && snapshot.connections.length" ref="inputSharing" :peers="snapshot.connections"
+        :active-link="peer?.link" :visible="visible" @input-state="emit('inputState', $event)" @pick="selectPeer" />
+      <MouseShare v-else-if="snapshot.connections.length" ref="inputSharing" :peers="snapshot.connections"
         :active-link="peer?.link" :visible="visible" :preferences="snapshot.input_preferences"
         @input-state="emit('inputState', $event)" @pick="selectPeer" />
       <ScreenCast v-if="visible && snapshot.connections.length" :peers="snapshot.connections" />

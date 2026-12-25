@@ -1,4 +1,5 @@
 <script setup lang="ts">
+const harmony = String(import.meta.env.HARMONY) === "true";
 import FeaturePanel from "./FeaturePanel.vue";
 import { DownloadCloud } from "@lucide/vue";
 import { nextTick, onMounted, onUnmounted, ref } from "vue";
@@ -86,7 +87,7 @@ async function run(action: string, task?: Task) {
       link.value = seedId.value = seedName.value = "";
       seed.value = undefined;
     }
-    message.value = action === "export" ? "已导出到下载目录。" : "";
+    message.value = action === "export" ? (harmony ? "已保存到所选位置。" : "已导出到下载目录。") : "";
   } catch (e) { message.value = String(e); }
   finally { busy.value = false; }
 }
@@ -112,7 +113,8 @@ function status(task: Task) {
           <input ref="picker" type="file" accept=".torrent,application/x-bittorrent" @change="selectFile" />
         </label>
         <label>下载子目录（可选）<input v-model="folder" maxlength="80" placeholder="例如 Linux 镜像" /></label>
-        <small>电脑保存在下载目录的 AutoBackup-BT 下，手机保存在应用内，完成后可导出。每个任务使用独立目录。</small>
+        <small v-if="harmony">支持含 Tracker 或指定节点的 v1 种子及磁力链接。请保持应用在前台。退出应用后可手动继续下载，导出时子目录名会加到文件名前。</small>
+        <small v-else>电脑保存在下载目录的 AutoBackup-BT 下，手机保存在应用内，完成后可导出。每个任务使用独立目录。</small>
         <button class="primary" :disabled="!seedName && !link.trim()">开始 BT 下载</button>
       </fieldset>
     </form>
@@ -123,7 +125,7 @@ function status(task: Task) {
       <small>{{ status(task) }} · {{ (task.done/1048576).toFixed(1) }} / {{ (task.total/1048576).toFixed(1) }} MiB</small>
       <small v-if="!task.mobile">{{ task.path }}</small>
       <div>
-        <button v-if="task.finished && task.mobile" class="primary" :disabled="busy" @click="run('export',task)">导出到下载目录</button>
+        <button v-if="task.finished && task.mobile" class="primary" :disabled="busy" @click="run('export',task)">{{ harmony ? "选择位置导出" : "导出到下载目录" }}</button>
         <button v-if="!task.finished && task.state === 'live'" class="secondary" :disabled="busy" @click="run('pause',task)">暂停</button>
         <button v-if="!task.finished && ['paused','error'].includes(task.state)" class="secondary" :disabled="busy" @click="run('resume',task)">继续下载</button>
         <button v-if="!task.mobile" class="secondary" :disabled="busy" @click="run('forget',task)">移除并保留文件</button>

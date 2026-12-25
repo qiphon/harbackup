@@ -69,7 +69,7 @@ function saveHome(value: string) {
 const browserTab = ref<InstanceType<typeof BrowserTab>>();
 async function harmonyTools(event: Event) {
   const address = (event as CustomEvent<string>).detail;
-  if (!/^https?:\/\//i.test(address)) return;
+  if (!/^(https?:\/\/|magnet:\?)/i.test(address)) return;
   settingsOpen.value = false;
   page.value = "browser";
   await nextTick();

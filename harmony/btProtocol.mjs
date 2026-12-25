@@ -1,0 +1,268 @@
+// Download-only BitTorrent v1. Do not answer requests for data or metadata.
+import { sha1 } from '@noble/hashes/legacy'
+import { bytesToHex, hexToBytes, concatBytes as join } from '@noble/hashes/utils'
+import { equalBytes } from '@noble/ciphers/utils'
+
+export const base64 = bytes => {
+  let out=''
+  for(let i=0;i<bytes.length;i+=16384) out+=String.fromCharCode(...bytes.subarray(i,i+16384))
+  return btoa(out)
+}
+export const binary = text => Uint8Array.from(atob(text), c=>c.charCodeAt(0))
+const encode = text => new TextEncoder().encode(text)
+const decode = bytes => new TextDecoder('utf-8',{fatal:true}).decode(bytes)
+const block = 16384, maxSeed = 4194304
+const random = n => crypto.getRandomValues(new Uint8Array(n))
+const u32 = n => Uint8Array.of(n>>>24,n>>>16,n>>>8,n)
+const read = (b,at=0) => new DataView(b.buffer,b.byteOffset,b.length).getUint32(at)
+const byte = n => Uint8Array.of(n)
+function check(valid) { if (!valid) throw '种子文件或节点数据无效' }
+
+// Keep the original info slice. Re-encoding changes the info hash.
+export function parse(bytes,partial=false) {
+  let pos=0, nodes=0, info
+  function value(depth) {
+    check(depth<=32 && ++nodes<=100000 && pos<bytes.length)
+    const type=bytes[pos]
+    if (type===100 || type===108) {
+      pos++
+      const obj=type===100 ? Object.create(null) : []
+      while (bytes[pos]!==101) {
+        if (type===108) obj.push(value(depth+1))
+        else {
+          const key=value(depth+1)
+          check(key instanceof Uint8Array && key.length<=4096)
+          const field=decode(key), start=pos
+          check(!Object.hasOwn(obj,field))
+          obj[field]=value(depth+1)
+          if (!depth && field==='info') info=bytes.subarray(start,pos)
+        }
+      }
+      pos++
+      return obj
+    }
+    if (type===105) pos++
+    const start=pos
+    while(pos<bytes.length && bytes[pos]!==(type===105?101:58)) {
+      check(pos-start<17)
+      pos++
+    }
+    const text=decode(bytes.subarray(start,pos++)), n=Number(text)
+    check(String(n)===text && Number.isSafeInteger(n) && pos<=bytes.length)
+    if (type===105) return n
+    check(n>=0 && n<=bytes.length-pos)
+    return bytes.subarray(pos,pos+=n)
+  }
+  const data=value(0)
+  check(partial || pos===bytes.length)
+  return {data,info,used:pos}
+}
+export function part(s) {
+  check(typeof s==='string' && s.length>0 && s.length<=200 && !/[\\/:*?"<>|\x00-\x1f]/.test(s) && !/[. ]$/.test(s))
+  return s
+}
+export function metadata(info) {
+  const i=parse(info).data
+  const name=part(decode(i['name.utf-8']||i.name)), size=i['piece length']
+  check(Number.isInteger(size) && size>0 && size<=16*1024*1024)
+  let total=0
+  const files=(i.files||[{length:i.length,path:[i.name]}]).map(f=>{
+    const path=f['path.utf-8']||f.path
+    check(Array.isArray(path) && path.length>0 && path.length<=32 && Number.isSafeInteger(f.length) && f.length>=0)
+    const label=path.map(x=>part(decode(x))).join('_')
+    const offset=total
+    total+=f.length
+    return {name:label,offset,size:f.length}
+  })
+  check(total>0 && total<=2**43 && files.length<=10000 && i.pieces instanceof Uint8Array &&
+    i.pieces.length===20*Math.ceil(total/size))
+  return {name,files,total,size,pieces:i.pieces}
+}
+function hashBytes(id) {
+  if (/^[a-f0-9]{40}$/i.test(id)) return hexToBytes(id)
+  check(/^[a-z2-7]{32}$/i.test(id))
+  let value=0,bits=0
+  const out=[]
+  for (const c of id.toUpperCase()) {
+    value=value*32+'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567'.indexOf(c)
+    bits+=5
+    if (bits>=8) { bits-=8; out.push(value>>bits); value&=(1<<bits)-1 }
+  }
+  return Uint8Array.from(out)
+}
+export function source(input) {
+  let trackers=[], hash, meta, peers=[]
+  if (typeof input==='string') {
+    check(input.length<=8192 && /^magnet:\?/i.test(input))
+    const q=new URL(input).searchParams
+    hash=hashBytes(q.getAll('xt').find(x=>/^urn:btih:/i.test(x))?.slice(9)||'')
+    trackers=q.getAll('tr')
+    for (const ep of q.getAll('x.pe')) {
+      const [ip,port]=ep.split(':')
+      if (/^[\d.]+$/.test(ip) && Number(port)>0 && Number(port)<=65535) peers.push({ip,port:Number(port)})
+    }
+  } else {
+    check(input.length>0 && input.length<=maxSeed)
+    const {data,info}=parse(input)
+    check(info)
+    hash=sha1(info)
+    meta=metadata(info)
+    trackers=[data.announce,...(data['announce-list']||[]).flat()].filter(Boolean).map(t=>decode(t))
+  }
+  const urls=[]
+  for (const tr of new Set(trackers)) {
+    try {
+      const url=new URL(tr)
+      if (/^(https?|udp):$/.test(url.protocol) && url.host && !url.username && !url.password && !url.hash && tr.length<=4096) urls.push(url)
+    } catch { /* Try other trackers. */ }
+  }
+  if (!urls.length && !peers.length) throw '请使用含 HTTP、HTTPS、UDP Tracker 或指定节点的磁力链接或种子。'
+  return {hash,key:bytesToHex(hash),meta,urls:urls.slice(0,10),peers}
+}
+
+function compact(bytes) {
+  check(bytes instanceof Uint8Array && bytes.length%6===0)
+  const list=[]
+  for (let i=0;i<bytes.length && list.length<60;i+=6) {
+    list.push({ip:bytes.subarray(i,i+4).join('.'),port:bytes[i+4]*256+bytes[i+5]})
+  }
+  return list
+}
+const escape = bytes => Array.from(bytes,b=>'%'+b.toString(16).padStart(2,'0')).join('')
+async function announce(call,url,{hash,meta},id) {
+  const left=meta?.total||1
+  if (url.protocol==='udp:') {
+    const tx=random(4), tx2=random(4)
+    const connect=join(u32(0x417),u32(0x27101980),u32(0),tx)
+    const announce=join(u32(1),tx2,hash,id,new Uint8Array(8),u32(Math.floor(left/2**32)),u32(left),
+      new Uint8Array(8),u32(2),u32(0),random(4),u32(40),Uint8Array.of(26,225))
+    const result=binary(await call('udp',{host:url.hostname,port:Number(url.port),data:base64(connect),announce:base64(announce)}))
+    check(read(result)===1 && read(result,4)===read(tx2))
+    return compact(result.subarray(20))
+  }
+  const address=url.href+(url.search?'&':'?')+'info_hash='+escape(hash)+'&peer_id='+escape(id)+
+    '&uploaded=0&downloaded=0&port=6881&compact=1&numwant=40&event=started&left='+left
+  const {peers}=parse(binary(await call('tracker',{url:address}))).data
+  return Array.isArray(peers) ? peers.slice(0,60).map(p=>({ip:decode(p.ip),port:p.port})) : compact(peers)
+}
+
+// Accept fragmented/coalesced TCP messages, requesting at most eight blocks at a time.
+async function receive(call,src,id,task,commit) {
+  let rest=new Uint8Array()
+  async function take(n) {
+    const result=new Uint8Array(n)
+    for (let at=0;at<n;) {
+      if (!rest.length) rest=binary(await call('read'))
+      check(rest.length)
+      const count=Math.min(rest.length,n-at)
+      result.set(rest.subarray(0,count),at)
+      rest=rest.subarray(count)
+      at+=count
+    }
+    return result
+  }
+  const send=bytes=>call('send',{data:base64(bytes)})
+  const frame=(...parts)=>{const msg=join(...parts);return join(u32(msg.length),msg)}
+  const greeting=join(byte(19),encode('BitTorrent protocol'))
+  await send(join(greeting,Uint8Array.of(0,0,0,0,0,16,0,0),src.hash,id))
+  const hello=await take(68)
+  check(equalBytes(hello.subarray(0,20),greeting) && equalBytes(hello.subarray(28,48),src.hash))
+  if (!src.meta) {
+    check(hello[25]&16)
+    await send(frame(byte(20),byte(0),encode('d1:md11:ut_metadatai1eee')))
+  }
+  await send(frame(byte(2)))
+  let choked=true, extension, info, infoPos=0, availability
+  let partBytes, position=0, requested=0, idle=0
+  const pending=new Map()
+  while (++idle<300) {
+    if (src.meta && !choked) {
+      const {size,total}=src.meta
+      const part=Math.floor(task.done/size)
+      if (availability && !(availability[part>>>3] & (128>>(part%8)))) throw '节点缺少当前分片'
+      partBytes ??= new Uint8Array(Math.min(size,total-task.done))
+      const batch=[]
+      while (requested<partBytes.length && pending.size<8) {
+        const n=Math.min(block,partBytes.length-requested)
+        batch.push(frame(byte(6),u32(part),u32(requested),u32(n)))
+        pending.set(requested,n)
+        requested+=n
+      }
+      if (batch.length) await send(join(...batch))
+    }
+    const n=read(await take(4))
+    if (!n) continue
+    check(n<=1048576)
+    const msg=await take(n)
+    if (msg[0]===0) { if (pending.size) throw '节点暂停传输'; choked=true }
+    if (msg[0]===1) choked=false
+    if (msg[0]===5) availability=msg.subarray(1)
+    if (msg[0]===4 && availability) {
+      const idx=read(msg,1)
+      if ((idx>>>3)<availability.length) availability[idx>>>3]|=128>>(idx%8)
+    }
+    if (!src.meta && msg[0]===20 && (msg[1]===0 || msg[1]===1)) {
+      const {data,used}=parse(msg.subarray(2),true)
+      if (msg[1]===0) {
+        extension=data.m?.ut_metadata
+        check(!info && extension>0 && extension<256 && data.metadata_size>0 && data.metadata_size<=maxSeed)
+        info=new Uint8Array(data.metadata_size)
+      } else {
+        const bytes=msg.subarray(2+used)
+        check(info && data.msg_type===1 && data.piece===infoPos/block && bytes.length===Math.min(block,info.length-infoPos))
+        info.set(bytes,infoPos)
+        infoPos+=bytes.length
+        idle=0
+        if (infoPos===info.length) {
+          check(equalBytes(sha1(info),src.hash))
+          src.meta=metadata(info)
+          src.info=info
+          task.name=src.meta.name
+          task.total=src.meta.total
+          continue
+        }
+      }
+      await send(frame(byte(20),byte(extension),encode('d8:msg_typei0e5:piecei'+infoPos/block+'ee')))
+    }
+    if (msg[0]===7) {
+      const offset=read(msg,5), part=read(msg,1)
+      check(partBytes && pending.get(offset)===n-9 && part*src.meta.size===task.done)
+      partBytes.set(msg.subarray(9),offset)
+      pending.delete(offset)
+      position+=n-9
+      idle=0
+      if (position===partBytes.length) {
+        check(equalBytes(sha1(partBytes),src.meta.pieces.subarray(part*20,part*20+20)))
+        await commit(partBytes)
+        if (task.done===task.total) return
+        partBytes=undefined
+        position=requested=0
+      }
+    }
+  }
+  throw '节点未响应'
+}
+
+export async function transfer(call,src,task,commit,active) {
+  const peerId=join(encode('-AB1000-'),random(12))
+  const seen=new Set()
+  for (const url of [null,...src.urls]) {
+    if (!active()) return
+    let peers
+    try { peers=url ? await announce(call,url,src,peerId) : src.peers }
+    catch { continue }
+    for (const peer of peers) {
+      if (!active()) return
+      const key=peer.ip+':'+peer.port
+      if (seen.has(key) || seen.size>=48) continue
+      seen.add(key)
+      try {
+        await call('connect',peer)
+        await receive(call,src,peerId,task,commit)
+        return
+      } catch { /* Continue with the next peer at the last verified piece. */ }
+      finally { await call('close').catch(()=>{}) }
+    }
+  }
+  throw '没有可用节点，请检查网络和种子来源后重试'
+}

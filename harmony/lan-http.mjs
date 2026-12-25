@@ -36,16 +36,26 @@ export function parseHead(bytes,response) {
 export function createTransport(call,route,receiveFile,beacon) {
   const sockets=new Map()
   let local
+  function ensureLive(id){
+    const s=sockets.get(id)
+    if(!s || s.signal?.aborted) throw '连接已取消'
+    if(s.until!==undefined && Date.now()>=s.until) {
+      close(s,'请求超时')
+      throw '请求超时'
+    }
+  }
   const send=async (id,bytes)=>{
     for(let i=0;i<bytes.length;i+=262144){
-      if(!sockets.has(id)) throw '连接已关闭'
+      ensureLive(id)
       await call('send',{id,data:base64(bytes.subarray(i,i+262144))})
     }
   }
-  function close(s){
+  function close(s,reason='局域网连接中断，请重试'){
     if(!sockets.delete(s.id)) return
     clearTimeout(s.timer)
-    s.reject?.('局域网连接中断，请重试')
+    clearTimeout(s.deadline)
+    s.signal?.removeEventListener('abort',s.abort)
+    s.reject?.(reason)
     if(s.file) void s.file.abort().catch(()=>{})
     void call('close',{id:s.id}).catch(()=>{})
   }
@@ -76,6 +86,7 @@ export function createTransport(call,route,receiveFile,beacon) {
     }
   }
   async function feed(s,bytes) {
+    ensureLive(s.id)
     if(!s.head){
       if(!s.prefix) s.prefix=new Uint8Array(16384)
       for(let i=0;i<bytes.length;i++){
@@ -149,7 +160,9 @@ export function createTransport(call,route,receiveFile,beacon) {
       close(s)
     })
   }
-  async function open(url,method,size,json=false){
+  async function open(url,method,size,json=false,deadlineMs,signal){
+    if(signal?.aborted) throw '连接已取消'
+    if(deadlineMs!==undefined&&(!Number.isFinite(deadlineMs)||deadlineMs<=0)) throw '请求超时'
     const match=/^http:\/\/([\d.]+):(\d+)(\/[\x21-\x7e]*)$/.exec(url)
     if(!match || !local) throw '共享未开启或地址无效'
     const {ip,port}=endpoint(match[1],Number(match[2])),path=match[3]
@@ -158,18 +171,33 @@ export function createTransport(call,route,receiveFile,beacon) {
     const s=add(id,ip,path==='/pair/request'?51000:path.includes('/files/')?45000:6000)
     const result=new Promise((resolve,reject)=>{s.resolve=resolve;s.reject=reject})
     result.catch(()=>{})
+    // A total budget, independent of the idle timer that chunks refresh.
+    if(deadlineMs!==undefined) {
+      s.until=Date.now()+deadlineMs
+      s.deadline=setTimeout(()=>close(s,'请求超时'),deadlineMs)
+    }
+    s.signal=signal
+    s.abort=()=>close(s,'连接已取消')
+    signal?.addEventListener('abort',s.abort,{once:true})
+    const write=async bytes=>{
+      if(!bytes.length) return
+      ensureLive(id)
+      refresh(s)
+      await Promise.race([send(id,bytes),result])
+    }
     try{
-      await call('connect',{id,ip,port})
+      await Promise.race([call('connect',{id,ip,port}),result])
+      ensureLive(id)
       const headers=[method+' '+path+' HTTP/1.1','Host: '+ip+':'+port,'Connection: close',
         'Content-Type: '+(json?'application/json':'application/octet-stream'),'Content-Length: '+size]
-      await send(id,encode(headers.join('\r\n')+'\r\n\r\n'))
-      return {write:bytes=>{refresh(s);return send(id,bytes)},result,close:()=>close(s)}
+      await write(encode(headers.join('\r\n')+'\r\n\r\n'))
+      return {write,result,close:()=>close(s)}
     }catch(e){close(s);throw e}
   }
-  async function request(url,method='GET',body) {
+  async function request(url,method='GET',body,deadlineMs,signal) {
     const json=!!body && !(body instanceof Uint8Array)
     const bytes=json?encode(JSON.stringify(body)):body||new Uint8Array()
-    const connection=await open(url,method,bytes.length,json)
+    const connection=await open(url,method,bytes.length,json,deadlineMs,signal)
     try{
       await connection.write(bytes)
       return await connection.result
