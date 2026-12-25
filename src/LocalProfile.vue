@@ -7,6 +7,7 @@ import { readScopes, type ProfileResult } from "./profileSettings";
 
 const props = defineProps<{ folder:string; canExport:boolean; pending:boolean; blocked:boolean }>();
 const emit = defineEmits<{ restored:[profile:ProfileResult] }>();
+const harmony = String(import.meta.env.HARMONY) === "true";
 const available = ref(false);
 const history = ref<string[]>([]);
 const password = ref("");
@@ -71,7 +72,8 @@ async function transfer(action:"export"|"import"|"history", historyId?:string) {
     </div>
     <template v-if="canExport">
       <h3>创建本地备份</h3>
-      <p>使用上方密码保存 App Key、Secret Key、网盘目录、备份范围、后台模式、局域网用户名和浏览器书签。本机保留最近 10 份加密副本，卸载前请另存到共享目录。</p>
+      <p v-if="harmony">可导出供 Android 和鸿蒙读取的设备码授权配置，包含应用密钥、网盘目录、备份范围、局域网用户名和分类书签。本机保留最近 10 份加密副本。恢复后请重新选择文件夹和相册。</p>
+    <p v-else>使用上方密码保存 App Key、Secret Key、网盘目录、备份范围、后台模式、局域网用户名和浏览器书签。本机保留最近 10 份加密副本，卸载前请另存到共享目录。</p>
       <label class="login"><input type="checkbox" v-model="includeLogin" :disabled="busy" />在加密文件中包含登录令牌</label>
       <p v-if="includeLogin">持有文件和密码的人可能访问网盘。断开连接不会删除已导出的文件，令牌过期后需重新授权。</p>
       <button class="secondary" :disabled="pending || busy || blocked || password.length < 10" @click="transfer('export')">导出加密配置</button>

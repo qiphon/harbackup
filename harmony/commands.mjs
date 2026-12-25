@@ -8,6 +8,7 @@ import { createScheduler } from './scheduler.mjs'
 import { validatePreferences } from '../src/browserPreferences.ts'
 import { parseEndpoint, parsePairCode } from '../src/lanPairing.ts'
 import { seal, unseal } from './profile.mjs'
+import { portableProfile, readProfile, history } from './profileData.mjs'
 const api = 'https://pan.baidu.com/rest/2.0/xpan/'
 const oauth = 'https://openapi.baidu.com/oauth/2.0/'
 const form = args => new URLSearchParams(args).toString()
@@ -265,29 +266,39 @@ export function createCommands(native, storage = globalThis.localStorage) {
       case 'browser_downloads': return native('downloads')
       case 'cancel_browser_download': return native('cancelDownload',{id:a.id})
       case 'retry_browser_download': return native('retryDownload',{id:a.id})
-      case 'profile_history': return Object.keys(JSON.parse(storage.getItem('profiles')||'{}')).reverse()
+      case 'profile_history': return Object.keys(history(storage)).reverse()
       case 'local_profile': {
-        const records=JSON.parse(storage.getItem('profiles')||'{}')
+        const rev=generation
+        if (pending) throw '请先取消设备码授权'
         if (a.action==='export') {
-          const login = {...account}
-          if (!a.includeLogin) { delete login.access_token; delete login.refresh_token; delete login.expires }
-          const text=await seal({login,folder:a.folder,scopes:a.scopes,name:name()},a.password)
+          directory(a.folder)
+          if (!account.appKey || !account.secretKey) throw '请先配置百度网盘'
+          const data=portableProfile(account,a,storage,name())
+          const text=await seal(data,a.password,true)
+          if (rev!==generation) throw '账号已切换'
           if (!await native('writeProfile',{text})) return {done:false}
-          const entries = Object.entries(records).slice(-4)
-          entries.push([new Date().toISOString(),text])
-          try { storage.setItem('profiles',JSON.stringify(Object.fromEntries(entries))) }
-          catch { return {done:true,remembered:false} }
+          try {
+            const entries = Object.entries(history(storage)).slice(-9)
+            entries.push([String(Date.now()),text])
+            storage.setItem('profiles',JSON.stringify(Object.fromEntries(entries)))
+          } catch { return {done:true,remembered:false} }
           return {done:true,remembered:true}
         }
-        const text=a.action==='history'?records[a.historyId]:await native('readProfile')
+        if (!['history','import'].includes(a.action)) throw '操作无效'
+        const text=a.action==='history'?history(storage)[a.historyId]:await native('readProfile')
         if (!text) return {done:false}
-        const data=await unseal(text,a.password)
+        const data=readProfile(await unseal(text,a.password),text.startsWith('AB1:'),storage)
         directory(data.folder)
-        if (!data.login || typeof data.login!=='object' || typeof data.name!=='string' ||
-          data.scopes && (!Array.isArray(data.scopes) || data.scopes.some(s=>!['files','folder','images','videos'].includes(s)))) throw '配置无效'
-        if (!globalThis.confirm('恢复目录 '+data.folder+' 的设置并替换当前授权？')) return {done:false}
-        storage.setItem('lan.name',data.name)
-        generation++; files.clear(); scheduler.stop(); await cloud.pauseAll(); pending=undefined; await persist(data.login)
+        if (rev!==generation) throw '账号已切换'
+        if (!globalThis.confirm('恢复目录 '+data.folder+' 的设置并替换当前授权？书签按网址合并，自动备份将暂停，请重新选择文件夹和相册。')) return {done:false}
+        generation++
+        files.clear()
+        scheduler.stop()
+        await cloud.pauseAll()
+        if (generation!==rev+1) throw '账号已切换'
+        await persist(data.login)
+        if (generation!==rev+1) throw '账号已切换'
+        data.apply()
         return {done:true,folder:data.folder,scopes:data.scopes,mode:'off',hasLogin:!!account.access_token}
       }
       case 'plugin:app|exit': return native('exit')

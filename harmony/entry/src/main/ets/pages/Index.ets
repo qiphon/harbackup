@@ -217,8 +217,14 @@ class Bridge {
         config.newFileNames = ['HarmonyBackup.abprofile'];
         const paths = await new picker.DocumentViewPicker(this.context).save(config);
         if (paths.length === 0 || !a.text) return false;
+        if (!a.text.startsWith('AB1:')) throw new Error('profile');
+        const bytes = new util.Base64Helper().decodeSync(a.text.slice(4));
+        if (bytes.length > 262144 || bytes.length < 54) throw new Error('size');
         const file = await fs.open(paths[0], fs.OpenMode.WRITE_ONLY | fs.OpenMode.TRUNC);
-        try { return (await fs.write(file.fd, a.text)) === a.text.length; }
+        try {
+          if (await fs.write(file.fd, bytes.slice().buffer) !== bytes.length) throw new Error('write');
+          return true;
+        }
         finally { await fs.close(file); }
       }
       case 'readProfile': {
@@ -226,8 +232,17 @@ class Bridge {
         options.maxSelectNumber = 1;
         const paths = await new picker.DocumentViewPicker(this.context).select(options);
         if (!paths.length) return '';
-        if ((await fs.stat(paths[0])).size > 1048576) throw new Error('size');
-        return fs.readText(paths[0]);
+        const file = await fs.open(paths[0], fs.OpenMode.READ_ONLY);
+        try {
+          const size = (await fs.stat(file.fd)).size;
+          if (size <= 0 || size > 1048576) throw new Error('size');
+          const data = new ArrayBuffer(size);
+          if (await fs.read(file.fd, data) !== size) throw new Error('read');
+          const bytes = new Uint8Array(data);
+          if (bytes[0] === 123) return buffer.from(bytes).toString('utf8');
+          if (size > 262144) throw new Error('size');
+          return 'AB1:' + new util.Base64Helper().encodeToStringSync(bytes);
+        } finally { await fs.close(file); }
       }
       case 'copyText': {
         if (!a.text || utf8(a.text).length > 65536) throw new Error('text');
