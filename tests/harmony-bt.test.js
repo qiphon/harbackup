@@ -84,3 +84,46 @@ it('keeps a private seed, restores completed tasks, exports and removes the data
   expect(await again({action:'delete',id:1})).toEqual([])
   expect(files.size).toBe(0)
 })
+
+it.each(['data','info'])('stops before the second peer on a failed %s write and explains storage recovery', async kind=>{
+  const {native}=simulator()
+  let full=true, saved
+  const bridge=vi.fn(async (action,a)=>{
+    if (full && action==='btFile' && a.op==='write' && a.kind===kind) throw Error('ENOSPC private/path')
+    return native(action,a)
+  })
+  const command=createDownloads(bridge,{getItem:()=>saved,setItem:(_,value)=>{saved=value}})
+  await command({action:'add',magnet:magnet+'&x.pe=5.6.7.8:8000'})
+  await vi.waitFor(async()=>expect((await command({action:'list'}))[0]).toMatchObject({
+    done:0,finished:false,state:'error',detail:expect.stringContaining('空间')
+  }))
+  expect(bridge.mock.calls.filter(([,a])=>a.op==='connect')).toHaveLength(1)
+  expect(bridge.mock.calls.at(-1)[1].op).toBe('close')
+  expect(saved).not.toContain('private/path')
+  full=false
+  await command({action:'resume',id:1})
+  await vi.waitFor(async()=>expect((await command({action:'list'}))[0]).toMatchObject({
+    state:'complete',finished:true,done:5,detail:''
+  }))
+})
+
+it('reports a task storage quota failure without unhandled finalization errors', async()=>{
+  const {native}=simulator()
+  let count=0
+  const command=createDownloads(native,{getItem:()=>null,setItem:()=>{if(++count>1) throw Error('quota')}})
+  await command({action:'add',magnet:magnet+'&x.pe=5.6.7.8:8000'})
+  await vi.waitFor(async()=>expect((await command({action:'list'}))[0]).toMatchObject({
+    done:5,finished:false,state:'error',detail:expect.stringContaining('进度')
+  }))
+  expect(native.mock.calls.filter(([,a])=>a.op==='connect')).toHaveLength(1)
+})
+
+it('keeps the committed offset when the existing data cannot be read for verification', async()=>{
+  const {native,files}=simulator()
+  files.set('seed',seed)
+  let saved=JSON.stringify([{id:1,hash:source(seed).key,total:5,done:5,finished:false}])
+  const command=createDownloads(native,{getItem:()=>saved,setItem:(_,value)=>{saved=value}})
+  await command({action:'resume',id:1})
+  await vi.waitFor(async()=>expect((await command({action:'list'}))[0]).toMatchObject({state:'error',done:5}))
+  expect(JSON.parse(saved)[0].done).toBe(5)
+})

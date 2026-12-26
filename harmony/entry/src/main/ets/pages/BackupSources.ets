@@ -17,13 +17,37 @@ function label(path: string): string {
 
 // The shared backup list is flat. Escape the separator so nested files with
 // identical basenames remain distinct and keep their original extensions.
-async function collect(root: string): Promise<BackupEntry[]> {
+interface Listing { stamp: string; children: string[]; expires: number }
+
+// Cache only names of directory entries. Re-stat each child and hash each
+// file even on hits. A file edit need not change its parent directory.
+async function directoryStamp(path: string): Promise<string> {
+  if (deviceInfo.sdkApiVersion < 15) return '';
+  const stat = await fs.lstat(path);
+  if (!stat.isDirectory()) throw new Error('folder changed');
+  if (!stat.mtimeNs || !stat.ctimeNs || !stat.ino) return '';
+  return stat.ino.toString() + ':' + stat.mtimeNs.toString() + ':' + stat.ctimeNs.toString();
+}
+async function collect(root: string, cache?: Map<string, Listing>): Promise<BackupEntry[]> {
   const entries: BackupEntry[] = [];
   const base = new fileUri.FileUri(root).path;
   const pending: string[] = [''];
   while (pending.length > 0) {
     const directory = pending.pop() as string;
-    for (const child of await fs.listFile(base + directory)) {
+    const current = base + directory;
+    const stamp = cache ? await directoryStamp(current) : '';
+    const cached = cache?.get(current);
+    let names: string[];
+    if (cached && stamp && cached.stamp === stamp && cached.expires > Date.now()) {
+      names = cached.children;
+    } else {
+      names = await fs.listFile(current);
+      if (cache && stamp && names.length <= 2048 && (await directoryStamp(current)) === stamp) {
+        if (cache.size >= 128) cache.clear();
+        cache.set(current, { stamp: stamp, children: names, expires: Date.now() + 21600000 });
+      }
+    }
+    for (const child of names) {
       if (!child || child === '.' || child === '..' || /[\\/]/.test(child)) continue;
       const relative = directory + '/' + child;
       const path = base + relative;
@@ -57,6 +81,7 @@ export class BackupSources {
   private context: common.UIAbilityContext;
   private manual: Map<number, string> = new Map();
   private automatic: Map<number, string> = new Map();
+  private listings: Map<string, Listing> = new Map();
   private sequence: number = 0;
   private tree: string = '';
   private media: string[] = [];
@@ -98,6 +123,7 @@ export class BackupSources {
     const store = this.settings();
     const root = store.getSync('uri', '') as string;
     this.tree = '';
+    this.listings = new Map();
     this.automatic.clear();
     store.deleteSync('id');
     store.deleteSync('uri');
@@ -120,6 +146,7 @@ export class BackupSources {
     const name = label(root) || '已授权目录';
     if (root !== store.getSync('uri', '')) await this.forget();
     this.tree = root;
+    this.listings = new Map();
     this.automatic.clear();
     try {
       await fileShare.persistPermission(policy(root));
@@ -178,7 +205,7 @@ export class BackupSources {
     const root = this.tree;
     const media = this.media;
     if ((includeFolder && !root) || (includeMedia && !media.length)) throw new Error('source');
-    const entries: BackupEntry[] = includeFolder ? await collect(root) : [];
+    const entries: BackupEntry[] = includeFolder ? await collect(root, this.listings) : [];
     if (includeMedia) {
       for (const uri of media) entries.push({ path: uri, name: label(uri) });
     }

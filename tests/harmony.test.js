@@ -9,7 +9,7 @@ function setup() {
       return store.get('asset')||'{}'
     }
     if (action==='uuid') return uuid
-    if (action==='hash') return {size:10,hashes:['a','b']}
+    if (action==='hash') return {size:10,hashes:['a','b'],digest:'a'.repeat(64)}
     if (action==='request') {
       requests.push(args)
       const next=replies.shift()
@@ -20,18 +20,23 @@ function setup() {
   })
   const invoke=createCommands(native,{getItem:k=>store.get(k),setItem:(k,v)=>store.set(k,v),removeItem:k=>store.delete(k)})
   async function login(){
+    vi.useFakeTimers({toFake:['Date']})
     replies.push({device_code:'code',user_code:'USER'},{access_token:'TOKEN'})
     await invoke('baidu_start_device_auth',{appKey:'APP',secretKey:'SECRET'})
+    vi.advanceTimersByTime(5000)
     await invoke('baidu_poll_device_auth')
+    vi.useRealTimers()
   }
   return {invoke,store,replies,native,requests,login}
 }
-afterEach(()=>vi.unstubAllGlobals())
+afterEach(()=>{vi.unstubAllGlobals();vi.useRealTimers()})
 it('polls only a pending code and clears login on reset',async()=>{
+  vi.useFakeTimers()
   const {invoke,replies,native}=setup()
   replies.push({device_code:'c',user_code:'U'},{error:'authorization_pending'})
   await invoke('baidu_start_device_auth',{appKey:'K',secretKey:'S'})
   await invoke('baidu_open_device_page')
+  vi.advanceTimersByTime(5000)
   expect(native).toHaveBeenCalledWith('open',{url:'https://openapi.baidu.com/device'})
   await invoke('baidu_poll_device_auth')
   expect(await invoke('baidu_auth_status')).toMatchObject({status:'pending',user_code:'U'})
@@ -148,7 +153,8 @@ it('passes an explicit UA only to the browser and rejects header injection', asy
 it('only deletes the exact listed file and invalidates the selection',async()=>{
   const {login,invoke,replies,requests}=setup()
   await login()
-  replies.push({list:[{fs_id:42,server_filename:'a.txt',size:1}]},{errno:0,info:[{errno:0}]})
+  replies.push({list:[{fs_id:42,server_filename:'a.txt',size:1}]},
+    {list:[{fs_id:42,path:'/a.txt',isdir:0,size:1}]},{errno:0,info:[{errno:0}]})
   await invoke('drive_list',{directory:'/'})
   const item={id:'42',directory:'/',name:'a.txt',folder:false}
   await expect(invoke('drive_delete',{...item,name:'b.txt'})).rejects.toBeTruthy()

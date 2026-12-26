@@ -1,7 +1,6 @@
 import { bundleManager, common } from '@kit.AbilityKit';
 import { rcp } from '@kit.RemoteCommunicationKit';
 import { picker, fileIo as fs, hash } from '@kit.CoreFileKit';
-import { util } from '@kit.ArkTS';
 
 const API = 'https://api.github.com/repos/qiphon/harbackup/';
 const RELEASE = /^https:\/\/github\.com\/qiphon\/harbackup\/releases\/download\/v?\d+\.\d+\.\d+\/(AutoBackup-HarmonyOS|entry-default)(-signed|-unsigned)?\.hap$/i;
@@ -26,6 +25,9 @@ class Progress {
   phase: string = 'running';
   downloaded: number = 0;
   route: string = 'GitHub';
+  reused: number = 0;
+  networkBytes: number = 0;
+  message: string = '';
 }
 
 export class Updates {
@@ -68,37 +70,126 @@ export class Updates {
     return false;
   }
 
-  private async fetch(session: rcp.Session, app: PackageInfo, path: string): Promise<void> {
+  private checkRunning(): void {
+    if (this.progress.phase !== 'running') throw new Error('cancelled');
+  }
+
+  private async prepare(path: string, size: number): Promise<void> {
+    // Keep only the current digest. Never persist signed redirect URLs or tokens.
+    const names = await fs.listFile(this.context.cacheDir);
+    for (const name of names) {
+      if (!/^update-([a-f0-9]{64}\.part|[a-f0-9-]{36})$/i.test(name)) continue;
+      const old = this.context.cacheDir + '/' + name;
+      if (old !== path) await fs.unlink(old).catch(() => {});
+    }
+    if (await fs.access(path)) {
+      const stat = await fs.stat(path);
+      if (stat.size > size || Date.now() - stat.mtime * 1000 > 86400000) await fs.unlink(path);
+      else this.progress.downloaded = stat.size;
+    }
+  }
+
+  private async fetch(session: rcp.Session, app: PackageInfo, fd: number): Promise<boolean> {
     let url = app.url;
+    const offset = this.progress.downloaded;
+    this.progress.reused = offset;
+    const range = 'bytes ' + offset + '-' + (app.size - 1) + '/' + app.size;
     for (let hop = 0; hop < 5; hop++) {
       if (hop && !CDN.test(url)) throw new Error('redirect');
-      if (this.progress.phase !== 'running') throw new Error('cancelled');
-      this.progress.downloaded = 0;
-      const request = new rcp.Request(url, 'GET', { 'user-agent': 'HarBackup', 'accept-encoding': 'identity' });
-      request.configuration = { transfer: { autoRedirect: false, timeout: { connectMs: 15000, transferMs: 300000 } } };
-      const output = await fs.open(path, fs.OpenMode.CREATE | fs.OpenMode.WRITE_ONLY | fs.OpenMode.TRUNC);
-      let failed = false;
-      try {
-        request.destination = (bytes: ArrayBuffer): void => {
-          if (failed) return;
-          try {
-            if (this.progress.downloaded + bytes.byteLength > app.size || this.progress.phase !== 'running') throw new Error('size');
-            const count = fs.writeSync(output.fd, bytes);
-            if (count !== bytes.byteLength) throw new Error('write');
-            this.progress.downloaded += count;
-          } catch {
-            failed = true;
-            session.cancel();
+      this.checkRunning();
+      const headers: rcp.RequestHeaders = { 'user-agent': 'HarBackup', 'accept-encoding': 'identity' };
+      if (offset) headers.range = 'bytes=' + offset + '-';
+      const request = new rcp.Request(url, 'GET', headers);
+      let incoming: rcp.ResponseHeaders = {};
+      request.configuration = {
+        transfer: { autoRedirect: false, timeout: { connectMs: 15000, transferMs: 300000 } },
+        tracing: { httpEventsHandler: { onHeaderReceive: (h: rcp.ResponseHeaders) => { incoming = h; } } }
+      };
+      // API 12 supplies headers before data, but the status code only after fetch.
+      // Never append an error page, a redirect body or an unconfirmed range.
+      let restarted = false;
+      let writeFailed = false;
+      request.destination = async (bytes: ArrayBuffer): Promise<void> => {
+        if (writeFailed || this.progress.phase !== 'running' || incoming.location) return;
+        const advertised = incoming['content-range'];
+        if (advertised !== undefined && advertised !== range) return;
+        try {
+          if (offset && !advertised && !restarted) {
+            // A server ignoring Range can still send the entire file as a 200.
+            if (incoming['content-length'] !== String(app.size)) return;
+            await fs.truncate(fd, 0);
+            this.progress.downloaded = this.progress.reused = 0;
+            restarted = true;
           }
-        };
-        const result = await session.fetch(request);
-        if (failed || this.progress.phase !== 'running') throw new Error('download');
-        if (result.statusCode === 200 && this.progress.downloaded === app.size) return;
-        if (![301, 302, 303, 307, 308].includes(result.statusCode)) throw new Error('status');
-        url = result.headers['location'] ?? '';
-      } finally { await fs.close(output); }
+          if (this.progress.downloaded + bytes.byteLength > app.size) throw new Error('size');
+          const count = await fs.write(fd, bytes, { offset: this.progress.downloaded });
+          if (count !== bytes.byteLength) throw new Error('write');
+          this.progress.downloaded += count;
+          this.progress.networkBytes += count;
+          this.progress.message = '';
+        } catch {
+          writeFailed = true;
+          session.cancel();
+        }
+      };
+      let result: rcp.Response;
+      try {
+        result = await session.fetch(request);
+      } catch {
+        this.checkRunning();
+        if (writeFailed) throw new Error('write');
+        // Only bytes confirmed written are usable after a transport interruption.
+        await fs.truncate(fd, this.progress.downloaded);
+        return false;
+      }
+      this.checkRunning();
+      if (writeFailed) throw new Error('write');
+      const code = result.statusCode;
+      if ((code === 200 && (!offset || restarted)) ||
+          (code === 206 && !restarted && result.headers['content-range'] === range)) {
+        return this.progress.downloaded === app.size;
+      }
+      if (code === 416 || code === 206 || code === 200) {
+        await fs.truncate(fd, 0);
+        this.progress.downloaded = this.progress.reused = 0;
+        return false;
+      }
+      this.progress.downloaded = restarted ? 0 : offset;
+      await fs.truncate(fd, this.progress.downloaded);
+      if (code >= 500 || code === 408) return false;
+      if (![301, 302, 303, 307, 308].includes(code)) throw new Error('status');
+      url = result.headers.location ?? '';
     }
     throw new Error('redirect limit');
+  }
+
+  private async download(session: rcp.Session, app: PackageInfo, path: string): Promise<void> {
+    await this.prepare(path, app.size);
+    this.progress.reused = this.progress.downloaded;
+    let badDigest = false;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      this.checkRunning();
+      if (this.progress.downloaded < app.size) {
+        const output = await fs.open(path, fs.OpenMode.CREATE | fs.OpenMode.WRITE_ONLY);
+        try {
+          if (!await this.fetch(session, app, output.fd)) {
+            this.progress.message = '下载中断，正在重试…';
+            if (attempt < 2) await new Promise<void>(resolve => setTimeout(resolve, 500 * (attempt + 1)));
+            continue;
+          }
+        } finally { await fs.close(output); }
+      }
+      this.checkRunning();
+      this.progress.phase = 'verifying';
+      if ((await hash.hash(path, 'sha256')).toLowerCase() === app.checksum) return;
+      await fs.unlink(path);
+      this.progress.downloaded = this.progress.reused = 0;
+      if (badDigest || attempt === 2) throw new Error('digest');
+      badDigest = true;
+      this.progress.phase = 'running';
+      this.progress.message = '校验失败，正在重新下载…';
+    }
+    throw new Error('download');
   }
 
   // A development HAP may be unsigned. Export the verified artifact without
@@ -107,20 +198,19 @@ export class Updates {
     const archive = ARTIFACT.test(app.url);
     if (this.session || !(archive || RELEASE.test(app.url)) || !app.checksum || !/^[\da-f]{64}$/.test(app.checksum) ||
         !Number.isSafeInteger(app.size) || app.size < 4 || app.size > 536870912) throw new Error('package');
-    const path = this.context.cacheDir + '/update-' + util.generateRandomUUID();
+    const path = this.context.cacheDir + '/update-' + app.checksum + '.part';
     const session = rcp.createSession();
     this.session = session;
     this.progress = new Progress();
     if (archive) this.progress.route = 'nightly.link';
+    let discard = false;
     try {
-      await this.fetch(session, app, path);
-      this.progress.phase = 'verifying';
-      if ((await hash.hash(path, 'sha256')).toLowerCase() !== app.checksum) throw new Error('digest');
+      await this.download(session, app, path);
       this.progress.phase = 'saving';
       const options = new picker.DocumentSaveOptions();
       options.newFileNames = [archive ? 'AutoBackup-HarmonyOS-unsigned.zip' : app.url.substring(app.url.lastIndexOf('/') + 1)];
       const paths = await new picker.DocumentViewPicker(this.context).save(options);
-      if (!paths.length) return false;
+      if (!paths.length) { discard = true; return false; }
       const file = await fs.open(paths[0], fs.OpenMode.WRITE_ONLY | fs.OpenMode.TRUNC);
       try {
         await fs.copyFile(path, file.fd);
@@ -129,11 +219,22 @@ export class Updates {
         fs.truncateSync(file.fd, 0);
         throw new Error('save');
       } finally { await fs.close(file); }
+      discard = true;
       return true;
+    } catch {
+      if (this.progress.phase === 'cancelled') {
+        discard = true;
+        return false;
+      }
+      this.progress.message = this.progress.phase === 'verifying' ? '升级包校验失败，请重新下载。'
+        : this.progress.phase === 'saving' ? '保存失败，请检查存储空间后重试。'
+        : '下载未完成，请检查网络和存储空间，重试时将尝试续传。';
+      this.progress.phase = 'failed';
+      throw new Error(this.progress.message);
     } finally {
-      this.session = undefined;
       session.close();
-      await fs.unlink(path).catch(() => {});
+      if (discard) await fs.unlink(path).catch(() => {});
+      this.session = undefined;
     }
   }
 }

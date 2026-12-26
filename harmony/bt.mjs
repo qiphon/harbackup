@@ -1,4 +1,4 @@
-import { source, transfer, metadata, part, base64, binary } from './btProtocol.mjs'
+import { source, transfer, metadata, part, base64, binary, CommitError } from './btProtocol.mjs'
 import { sha1 } from '@noble/hashes/legacy'
 import { bytesToHex } from '@noble/hashes/utils'
 import { equalBytes } from '@noble/ciphers/utils'
@@ -6,6 +6,7 @@ import { equalBytes } from '@noble/ciphers/utils'
 const key='autobackup.bt.v1'
 const chunk=128*1024
 const max=4*1024*1024
+const storageError='写入失败，请检查设备剩余空间后继续下载。'
 
 export function createDownloads(native, storage) {
   let tasks
@@ -19,11 +20,13 @@ export function createDownloads(native, storage) {
     }
   }
   async function read(id,kind,offset=0,length=max) {
-    const out=new Uint8Array(length)
+    let out
     let pos=0
     while(pos<length) {
       const size=Math.min(chunk,length-pos)
       const bytes=binary(await file(id,'read',kind,{offset:offset+pos,size}))
+      if (!pos && (bytes.length<size || size===length)) return bytes
+      out??=new Uint8Array(length)
       out.set(bytes,pos)
       pos+=bytes.length
       if(bytes.length<size) break
@@ -44,6 +47,7 @@ export function createDownloads(native, storage) {
   function start(row) {
     if(running.size>=3 || running.has(row.hash)) throw '请等待其他任务结束后再开始'
     row.state='initializing'
+    row.detail=''
     const id=row.hash, token={}
     const active=()=>running.get(id)===token && !token.cancelled
     const check=()=>{if(!active()) throw '已停止'}
@@ -58,19 +62,20 @@ export function createDownloads(native, storage) {
       const src=await load(row)
       check()
       // Verify the committed prefix, including after a crash during a write.
-      const prior=row.done
-      row.done=0
+      // A concurrent task may persist all tasks while this one is being checked.
+      let verified=0
       if(src.meta) {
         const {size,pieces,total}=src.meta
-        for(let i=0;row.done<Math.min(prior,total);i++) {
+        for(let i=0;verified<Math.min(row.done,total);i++) {
           check()
-          const n=Math.min(size,total-row.done)
-          const data=await read(id,'data',row.done,n)
+          const n=Math.min(size,total-verified)
+          const data=await read(id,'data',verified,n)
           if(data.length!==n||!equalBytes(sha1(data),pieces.subarray(20*i,20*i+20))) break
-          row.done+=n
+          verified+=n
         }
       }
       check()
+      row.done=verified
       if(row.done && row.done===row.total) {row.finished=true;row.state='complete';return}
       row.state='live'
       await transfer(call,src,row,async bytes=>{
@@ -88,9 +93,16 @@ export function createDownloads(native, storage) {
       check()
       row.finished=row.done===row.total && row.total>0
       row.state=row.finished?'complete':'error'
-    })().catch(()=>{row.state=token.cancelled?'paused':'error'}).finally(()=>{
+    })().catch(error=>{
+      if (!token.cancelled) row.detail=error instanceof CommitError ? storageError :
+        row.state==='initializing' ? '无法读取下载文件，请检查本机存储。' : ''
+      row.state=token.cancelled?'paused':'error'
+    }).finally(()=>{
       running.delete(id)
-      save()
+      try { save() } catch {
+        row.detail='无法保存任务进度，请检查设备剩余空间。'
+        if (!token.cancelled && !row.finished) row.state='error'
+      }
     })
   }
   async function stop(row) {
@@ -114,9 +126,14 @@ export function createDownloads(native, storage) {
       if(tasks.some(t=>t.hash===src.key)) throw '此任务已添加'
       const row={hash:src.key,id:Math.max(0,...tasks.map(t=>t.id))+1,name:src.meta?.name||'磁力链接',
         folder,total:src.meta?.total||0,done:0,magnet:!!a.magnet,finished:false,mobile:true,state:'paused'}
-      await write(src.key,'seed',data)
+      try { await write(src.key,'seed',data) }
+      catch { throw storageError }
       tasks.push(row)
-      save()
+      try { save() } catch {
+        tasks.pop()
+        await file(src.key,'delete','data').catch(()=>{})
+        throw storageError
+      }
       start(row)
     } else if(a.action!=='list') {
       const row=tasks.find(t=>t.id===a.id)
@@ -136,6 +153,6 @@ export function createDownloads(native, storage) {
       } else throw '该操作不可用'
       save()
     }
-    return tasks.map(({id,name,done,total,finished,state,mobile})=>({id,name,done,total,finished,state,mobile}))
+    return tasks.map(({id,name,done,total,finished,state,mobile,detail})=>({id,name,done,total,finished,state,mobile,detail}))
   }
 }

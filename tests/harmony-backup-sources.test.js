@@ -43,8 +43,32 @@ function setup() {
   }
   runInNewContext(outputText,{exports,require:name=>modules[name]})
   const create = ()=>new exports.BackupSources({abilityInfo:{bundleName:'test',name:'EntryAbility'}})
-  return {sources:create(),create,store,media,select,listFile,permissions,manager}
+  return {sources:create(),create,store,media,select,listFile,lstat,files,permissions,manager}
 }
+
+it('reuses stable directory names and relists only modified subdirectories while checking all files',async()=>{
+  const {sources,listFile,lstat,files}=setup()
+  let version=1
+  lstat.mockImplementation(async p=>({ino:1n,ctimeNs:7n,mtimeNs:BigInt(p==='/backup/one'?version:1),
+    isDirectory:()=>!!files[p], isFile:()=>!files[p]&&!p.endsWith('link')}))
+  await sources.folder()
+  await sources.scan(true,false)
+  expect(listFile).toHaveBeenCalledTimes(3)
+  listFile.mockClear()
+  lstat.mockClear()
+  await sources.scan(true,false)
+  expect(listFile).not.toHaveBeenCalled()
+  expect(lstat).toHaveBeenCalledWith('/backup/one/A.jpg')
+  version++
+  files['/backup/one']=['B.jpg']
+  const next=await sources.scan(true,false)
+  expect(next.some(item=>item.name==='one~sB.jpg')).toBe(true)
+  expect(listFile.mock.calls).toEqual([['/backup/one']])
+  await sources.forget()
+  await sources.folder()
+  await sources.scan(true,false)
+  expect(listFile).toHaveBeenCalledTimes(4)
+})
 
 it('walks nested folders without following symlinks and escapes ambiguous flat names',async()=>{
   const {sources,select,listFile} = setup()

@@ -12,12 +12,13 @@ export interface CloudArgs {
   authorization?: string;
   awsDate?: string;
   startByte?: number;
-  version?: string;
+  stamp?: string;
 }
 
 interface SourceInfo {
   size: number;
-  version: string;
+  stamp: string;
+  version?: string;
 }
 
 interface Reply {
@@ -27,13 +28,32 @@ interface Reply {
 
 // Only use the URI from the native selection map. Return a fingerprint, not
 // the file path or unbounded file data, to the local WebView.
-async function info(path: string, fd: number): Promise<SourceInfo> {
+async function info(path: string, fd: number, fingerprint: boolean): Promise<SourceInfo> {
   const stat = await fs.stat(fd);
   if (!stat.isFile() || !Number.isSafeInteger(stat.size) || stat.size < 1) throw new Error('size');
-  const md = cryptoFramework.createMd('SHA256');
+  // A cheap guard for every fragment. It is never used for deduplication.
+  const metadata = cryptoFramework.createMd('SHA256');
   const value = JSON.stringify([path, stat.size.toString(), stat.mtime.toString()]);
-  await md.update({ data: new util.TextEncoder().encodeInto(value) });
-  return { size: stat.size, version: buffer.from((await md.digest()).data).toString('hex') };
+  await metadata.update({ data: new util.TextEncoder().encodeInto(value) });
+  const stamp = buffer.from((await metadata.digest()).data).toString('hex');
+  if (!fingerprint) return { size: stat.size, stamp: stamp };
+
+  // Hash the source identity and bytes, even when an editor preserves mtime.
+  const md = cryptoFramework.createMd('SHA256');
+  const identity = JSON.stringify([path, stat.size.toString()]);
+  await md.update({ data: new util.TextEncoder().encodeInto(identity) });
+  const block = new ArrayBuffer(Math.min(stat.size, 4 * 1024 * 1024));
+  let offset = 0;
+  while (offset < stat.size) {
+    const count = Math.min(block.byteLength, stat.size - offset);
+    const read = await fs.read(fd, block, { offset: offset, length: count });
+    if (read < 1 || read > count) throw new Error('read');
+    await md.update({ data: new Uint8Array(block, 0, read) });
+    offset += read;
+  }
+  const after = await fs.stat(fd);
+  if (after.size !== stat.size || after.mtime !== stat.mtime) throw new Error('source changed');
+  return { size: stat.size, stamp: stamp, version: buffer.from((await md.digest()).data).toString('hex') };
 }
 
 async function send(req: rcp.Request): Promise<Reply> {
@@ -42,10 +62,13 @@ async function send(req: rcp.Request): Promise<Reply> {
   try {
     const response = await session.fetch(req);
     const status = response.statusCode;
-    if (status < 200 || status >= 300) throw new Error('cloud status');
+    if (status < 200 || status >= 300) return { status: status, body: '' };
     if (req.method === 'PUT') return { status: status, body: '' };
     if (!response.body || response.body.byteLength > 262144) throw new Error('cloud reply');
     return { status: status, body: response.toString() ?? '' };
+  } catch {
+    // Preserve a transport failure separately from a local file error.
+    return { status: 0, body: '' };
   } finally {
     session.close();
   }
@@ -72,9 +95,9 @@ export async function cloudRequest(a: CloudArgs, path: string): Promise<Object> 
   if ((a.operation !== 'put' && a.operation !== 'stat') || !path || a.index >= 0) throw new Error('source');
   const file = await fs.open(path, fs.OpenMode.READ_ONLY);
   try {
-    const current = await info(path, file.fd);
+    const current = await info(path, file.fd, a.operation === 'stat');
     if (a.operation === 'stat') return current;
-    if (current.version !== a.version || current.size !== a.size) throw new Error('source changed');
+    if (current.stamp !== a.stamp || current.size !== a.size) throw new Error('source changed');
     headers['content-type'] = 'application/octet-stream';
     if (a.startByte !== undefined) {
       // Pre-authorized Graph upload URLs must not receive the bearer token.

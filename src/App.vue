@@ -16,6 +16,7 @@ import DeviceAuthorization from "./DeviceAuthorization.vue";
 import Help from "./Help.vue";
 import SystemLog from "./SystemLog.vue";
 import FileBackup from "./FileBackup.vue";
+import TransferCenter from "./TransferCenter.vue";
 import BackupPermissions from "./BackupPermissions.vue";
 import LanTransfer from "./LanTransfer.vue";
 import BackupScope from "./BackupScope.vue";
@@ -445,6 +446,7 @@ onUnmounted(() => {
             <p class="section-description">{{ harmony ? "连接百度网盘后，可手动上传或定时备份选中的文件夹和照片。" : macFolders ? "连接百度网盘后，即可选择 Mac 上的文件夹并开启自动备份。" : "连接百度网盘后，即可上传文件或开启每小时自动备份。" }}</p>
             <button data-variant="primary" @click="connectDrive">前往设置连接百度网盘<ArrowUpRight :size="17" /></button>
           </div>
+          <TransferCenter v-if="harmony" :key="status + '-' + profileRevision" :visible="!settingsOpen && page === 'backup'" />
           <BackupPermissions />
         </section>
       </main>

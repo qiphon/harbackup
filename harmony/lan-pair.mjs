@@ -70,7 +70,7 @@ export function pairing(call,storage,session,request,remember) {
       storage.setItem('lan.trust',JSON.stringify(rows))
       for(const row of old) if(!rows.some(r=>r.id===row.id)) void call('forget',{id:row.id}).catch(()=>{})
     }
-    remember({...device,link:pair.link,grant,trustId,key:mac(pin,'screen-key',first,second),
+    await remember({...device,link:pair.link,grant,trustId,key:mac(pin,'screen-key',first,second),
       sent:0n,received:0n,history:[],missed:0})
   }
   async function connect({device,pin,autoPair},resume) {

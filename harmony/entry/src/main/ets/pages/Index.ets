@@ -1,3 +1,4 @@
+import { MediaRanges } from './MediaRanges';
 import { pasteboard } from '@kit.BasicServicesKit';
 import { Torrent } from './Torrent';
 import { TorrentFiles } from './TorrentFiles';
@@ -34,7 +35,7 @@ interface Args extends CloudArgs {
   text?: string;
   part?: number;
 }
-interface Hashes { hashes: string[]; size: number }
+interface Hashes { hashes: string[]; size: number; digest: string }
 
 function utf8(text: string): Uint8Array {
   return new util.TextEncoder().encodeInto(text);
@@ -47,6 +48,7 @@ class Bridge {
   private updates: Updates;
   private lan: Lan;
   downloads: Downloads;
+  media: MediaRanges = new MediaRanges();
 
   private controller: webview.WebviewController;
   private context: common.UIAbilityContext;
@@ -93,7 +95,7 @@ class Bridge {
   }
 
   private async block(a: Args, part: number): Promise<Uint8Array> {
-    if (a.text !== undefined) return utf8(a.text);
+    if (a.text !== undefined) return utf8(a.text).slice(part * CHUNK, (part + 1) * CHUNK);
     const file = await fs.open(this.source(a.index), fs.OpenMode.READ_ONLY);
     try {
       const offset = part * CHUNK;
@@ -105,21 +107,33 @@ class Bridge {
   }
 
   private async hash(a: Args): Promise<Hashes> {
-    let size = 0;
-    if (a.text !== undefined) size = buffer.from(a.text, 'utf-8').length;
-    else {
-      const file = await fs.open(this.source(a.index), fs.OpenMode.READ_ONLY);
-      try { size = (await fs.stat(file.fd)).size; }
-      finally { await fs.close(file); }
-    }
-    if (size < 1 || size > CHUNK * 1024) throw new Error('size');
     const hashes: string[] = [];
-    for (let part = 0; part * CHUNK < size; part++) {
-      const md = cryptoFramework.createMd('MD5');
-      await md.update({ data: await this.block(a, part) });
-      hashes.push(buffer.from((await md.digest()).data).toString('hex'));
+    const content = cryptoFramework.createMd('SHA256');
+    const text = a.text !== undefined ? utf8(a.text) : undefined;
+    const file = text ? undefined : await fs.open(this.source(a.index), fs.OpenMode.READ_ONLY);
+    try {
+      const info = file ? await fs.stat(file.fd) : undefined;
+      const size = info ? info.size : text ? text.byteLength : 0;
+      if (size < 1 || size > CHUNK * 1024) throw new Error('size');
+      for (let offset = 0; offset < size; offset += CHUNK) {
+        const length = Math.min(CHUNK, size - offset);
+        const bytes = text ? text.slice(offset, offset + length) : new Uint8Array(length);
+        if (file && await fs.read(file.fd, bytes.buffer, { offset: offset, length: length }) !== length) {
+          throw new Error('read');
+        }
+        await content.update({ data: bytes });
+        const md = cryptoFramework.createMd('MD5');
+        await md.update({ data: bytes });
+        hashes.push(buffer.from((await md.digest()).data).toString('hex'));
+      }
+      if (file && info) {
+        const last = await fs.stat(file.fd);
+        if (last.size !== size || last.mtime !== info.mtime || last.ctime !== info.ctime) throw new Error('changed');
+      }
+      return { size: size, hashes: hashes, digest: buffer.from((await content.digest()).data).toString('hex') };
+    } finally {
+      if (file) await fs.close(file);
     }
-    return { size: size, hashes: hashes };
   }
 
   private async request(a: Args, save: boolean): Promise<Object> {
@@ -150,6 +164,10 @@ class Bridge {
       if (body !== '') options.extraData = body;
       if (save) return await this.save(client, a, options);
       const result = await client.request(a.url, options);
+      if (a.url.startsWith('https://openapi.baidu.com/oauth/2.0/token?')) {
+        if (result.responseCode === 429) return JSON.stringify({ error: 'slow_down' });
+        if (result.responseCode === 400) return result.result;
+      }
       if (result.responseCode !== 200) throw new Error('http');
       return result.result;
     } finally { client.destroy(); }
@@ -162,6 +180,7 @@ class Bridge {
     if (!paths.length) return false;
     const file = await fs.open(paths[0], fs.OpenMode.WRITE_ONLY | fs.OpenMode.TRUNC);
     let count = 0;
+    let notified = 0;
     let failed = false;
     try {
       client.on('dataReceive', (bytes: ArrayBuffer) => {
@@ -170,6 +189,12 @@ class Bridge {
           const n = fs.writeSync(file.fd, bytes);
           count += n;
           failed = n !== bytes.byteLength;
+          const now = Date.now();
+          if (!failed && now - notified >= 500) {
+            notified = now;
+            this.controller.runJavaScript('globalThis.harmonyTransferProgress?.(' +
+              JSON.stringify(a.id) + ',' + count.toString() + ')').catch(() => {});
+          }
         } catch { failed = true; }
       });
       const status = await client.requestInStream(a.url, options);
@@ -183,6 +208,9 @@ class Bridge {
 
   private async perform(action: string, a: Args): Promise<Object> {
     switch (action) {
+      case 'mediaOpen': return this.media.open(a.url, a.size, a.name);
+      case 'mediaClose': this.media.close(a.id); return true;
+      case 'mediaClear': this.media.clear(); return true;
       case 'updateVersion': return this.updates.version();
       case 'updateQuery': return this.updates.query(a.mode);
       case 'saveUpdate': return this.updates.save({ name: a.name, url: a.url, size: a.size, checksum: a.checksum });
@@ -411,6 +439,10 @@ struct Index {
         .width('100%').height('100%')
         .javaScriptAccess(true).domStorageAccess(true)
         .onShowFileSelector((event) => event ? this.selectWebFiles(event) : false)
+        .onInterceptRequest((event) => {
+          if (!event) return null;
+          return this.bridge.media.intercept(event.request);
+        })
         .onScreenCaptureRequest((event) => {
           if (event) this.requestCapture(event.handler);
         })

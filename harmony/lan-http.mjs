@@ -85,7 +85,7 @@ export function createTransport(call,route,receiveFile,beacon) {
       }
     }
   }
-  async function feed(s,bytes) {
+  async function feed(s,bytes,receipt) {
     ensureLive(s.id)
     if(!s.head){
       if(!s.prefix) s.prefix=new Uint8Array(16384)
@@ -100,9 +100,17 @@ export function createTransport(call,route,receiveFile,beacon) {
           head.ip=s.ip
           if(head.method==='PUT' && /^\/([\da-f]{32}\/files|room\/upload)\//.test(head.path)) {
             if(!('content-length' in head.headers)) throw 411
+            if(local.direct){
+              // Native already streamed this body to its own cache id.
+              // Validate the original header and live grant again before rename.
+              if(!receipt||!/^rx-[a-f0-9]{32}$/.test(s.id)||bytes.length!==i+1) throw 400
+              head.localId=s.id.slice(3)
+              s.offset=head.size
+            }
             s.file=await receiveFile(head)
           }
         }
+        if(receipt&&!s.file) throw 400
         if(!s.file) {
           const limit=s.resolve || head.path==='/room/cast'?1500028:65536
           if(head.size>limit) throw 413
@@ -141,7 +149,7 @@ export function createTransport(call,route,receiveFile,beacon) {
     }
     let s=sockets.get(id)
     if(!s) {
-      if(kind!=='incoming') return
+      if(kind!=='incoming' && !(kind==='receipt'&&local.direct)) return
       try{ endpoint(ip,1) }catch{ void call('close',{id}).catch(()=>{});return }
       s=add(id,ip)
     }
@@ -149,12 +157,13 @@ export function createTransport(call,route,receiveFile,beacon) {
       void s.queue.finally(()=>close(s))
       return
     }
+    if(kind==='receipt') s.receipt=true
     if(!data || (s.queued+=data.length)>12*1024**2) return close(s)
     refresh(s)
     s.queue=s.queue.then(async()=>{
       if(sockets.get(id)!==s) return
       s.queued-=data.length
-      await feed(s,unbase64(data))
+      await feed(s,unbase64(data),kind==='receipt')
     }).catch(async status=>{
       if(!s.resolve) await reply(s,{status:Number.isInteger(status)?status:400}).catch(()=>{})
       close(s)
@@ -204,6 +213,7 @@ export function createTransport(call,route,receiveFile,beacon) {
     }finally{connection.close()}
   }
   return {request,open,event,
+    committing:()=>[...sockets.values()].some(s=>s.receipt||s.file),
     start(value){local=value;globalThis.harmonyLanEvent=event},
     stop(){local=null;for(const s of sockets.values()) close(s)
       if(globalThis.harmonyLanEvent===event) delete globalThis.harmonyLanEvent}

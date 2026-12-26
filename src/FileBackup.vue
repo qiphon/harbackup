@@ -14,11 +14,11 @@ import { readScopes, saveScopes, type Scope } from "./profileSettings";
 const emit = defineEmits<{ working: [busy:boolean] }>();
 type Source = { index: number; name: string; storedName?: string };
 type Selection = { items?: Source[]; cancelled?: boolean };
-type Backup = { id: string; name: string; size: number };
+type Backup = { id: string; name: string; size: number; modified?: number };
 const gallery = ref<{directory:string; files:Backup[]; id:string}>();
 const galleryView = ref<InstanceType<typeof Drive>>();
 defineExpose({ back: () => galleryView.value?.back() ?? false });
-type BackupPage = { files: Backup[]; names?: string[]; has_more: boolean };
+type BackupPage = { files: Backup[]; names?: string[]; versions?: string[]; has_more: boolean };
 
 const props = defineProps<{ folder: string; macFolders?: boolean }>();
 const macBusy = ref(false);
@@ -110,7 +110,21 @@ function kind(name: string) {
   if (/\.(pdf|docx?|xlsx?|pptx?|txt|md|csv)$/i.test(name)) return "文档";
   return "其他";
 }
-const visibleFiles = computed(() => category.value ? files.value.filter(f => kind(f.name) === category.value) : files.value);
+const historyName = ref("");
+const versionCounts = computed(() => {
+  const counts = new Map<string,number>();
+  for (const file of files.value) counts.set(file.name,(counts.get(file.name) ?? 0) + 1);
+  return counts;
+});
+watch(category, () => historyName.value = "");
+const visibleFiles = computed(() => {
+  const entries = category.value ? files.value.filter(f => kind(f.name) === category.value) : files.value;
+  if (!harmony) return entries;
+  if (historyName.value) return entries.filter(f => f.name === historyName.value);
+  const latest = new Map<string,Backup>();
+  for (const file of entries) if (!latest.has(file.name)) latest.set(file.name,file);
+  return [...latest.values()];
+});
 const folders = computed(() => ["图片","视频","音频","文档","其他","配置"].map(name =>
   ({name, count: files.value.filter(f => kind(f.name) === name).length})).filter(f => f.count));
 function size(bytes: number) {
@@ -216,10 +230,11 @@ function upload(queue: Source[], preserve = false) {
         batch.value = undefined;
         try {
           for (let start = 0; ; start += 100) {
-            progress.value = "正在核对网盘文件名 · 第 " + (start / 100 + 1) + " 页";
+            progress.value = (harmony ? "正在核对备份版本 · 第 " : "正在核对网盘文件名 · 第 ") + (start / 100 + 1) + " 页";
             const page = await invoke<BackupPage>("list_file_backups", { folder, offset: start });
             if (!valid()) return;
-            for (const name of page.names ?? page.files.map(file => file.name)) known.add(name);
+            const keys = harmony ? page.versions ?? [] : page.names ?? page.files.map(file => file.name);
+            for (const key of keys) known.add(key);
             if (!page.has_more) break;
           }
         } catch (problem) {
@@ -242,13 +257,18 @@ function upload(queue: Source[], preserve = false) {
           progress.value = (retryBatch ? "正在重传 " : "正在上传 ") + (index + 1) + "/" + queue.length;
           try {
             const name = source.storedName ?? source.name;
-            if (known.has(name)) {
+            if (!harmony && known.has(name)) {
               skipped++;
             } else {
-              await invoke("upload_backup_file", { folder, index: id, name: source.name });
-              known.add(name);
-              manualUpload.value = Date.now();
-              try { localStorage.setItem("backup.lastUpload", String(manualUpload.value)); } catch { /* session only */ }
+              const result = await invoke("upload_backup_file", {
+                folder, index: id, name: source.name, ...(harmony ? { versions:known } : {}),
+              });
+              if (harmony && result === null) skipped++;
+              else {
+                if (!harmony) known.add(name);
+                manualUpload.value = Date.now();
+                try { localStorage.setItem("backup.lastUpload", String(manualUpload.value)); } catch { /* session only */ }
+              }
             }
             if (!valid()) return;
             if (retryBatch) problems.value = problems.value.filter(item => item.source.index !== id);
@@ -266,7 +286,7 @@ function upload(queue: Source[], preserve = false) {
           batch.value.done++;
         }
         progress.value = (retryBatch ? "本次重传成功 " : "已备份 ") + (queue.length - failed - skipped)
-          + " 个文件，已跳过 " + skipped + " 个同名文件，失败 " + failed + " 个。";
+          + " 个文件，已跳过 " + skipped + (harmony ? " 个相同版本，失败 " : " 个同名文件，失败 ") + failed + " 个。";
         queue = nextRetries();
         retryBatch = true;
       }
@@ -294,7 +314,7 @@ function download(file: Backup) {
       <FeaturePanel name="manual" label="手动备份" :icon="CloudUpload" hint="选择文件或扫描相册"
         :note="selected.length ? '已选 ' + chosen.length : ''">
         <button type="button" class="secondary" :disabled="!!active" @click="single">上传单个文件</button>
-        <small>选择后直接上传，已有同名文件将跳过。</small>
+        <small>{{ harmony ? "自动核对内容，同名文件有变化时保留新旧版本。" : "选择后直接上传，已有同名文件将跳过。" }}</small>
         <div class="auth-form">
           <fieldset class="choices" :disabled="Boolean(active)">
             <legend>备份范围 · 可多选</legend>
@@ -318,7 +338,8 @@ function download(file: Backup) {
               </li>
             </ul>
             <button v-if="limit < selected.length" class="secondary" @click="limit += 50">显示更多文件</button>
-            <small>自动跳过当前网盘目录中的同名文件，即使文件内容不同。</small>
+            <small v-if="harmony">仅跳过同名且内容相同的版本。旧备份没有内容指纹时，首次会重新备份。</small>
+            <small v-else>自动跳过当前网盘目录中的同名文件，即使文件内容不同。</small>
             <button class="primary" type="button" :disabled="!!active || !chosen.length" @click="upload(chosen)">
               备份 {{ chosen.length }} 个文件
             </button>
@@ -351,7 +372,7 @@ function download(file: Backup) {
             @click="configure('pickMedia')">重新选择相册项目 · 已选 {{ schedule.mediaCount }} 项</button>
           <button v-if="schedule.treeName" type="button" class="secondary" :disabled="changing"
             @click="configure('pickFolder')">更换文件夹 · {{ schedule.treeName }}</button>
-          <small>包含子目录中的文档、音频、压缩包等所有类型。同名文件只上传一次。</small>
+          <small>包含子目录中的文档、音频、压缩包等所有类型。{{ harmony ? "内容变化会创建新版本。" : "同名文件只上传一次。" }}</small>
           <label class="all">
             <input type="checkbox" role="switch" :checked="!!schedule.allowMobile" :disabled="changing"
               @change="changeNetwork" />
@@ -415,6 +436,7 @@ function download(file: Backup) {
           </button>
         </div>
         <div v-else class="crumb"><button type="button" @click="category = ''">返回文件夹</button> / {{ category }}</div>
+        <button v-if="historyName" class="secondary" type="button" @click="historyName = ''">返回{{ category }} · 正在查看历史版本</button>
         <small v-if="hasMore">仅统计已加载的文件，加载更多可查看其他备份。</small>
         <ul class="backup-files" v-show="category">
           <li v-for="file in visibleFiles" :key="file.id" class="cloud-file">
@@ -422,7 +444,9 @@ function download(file: Backup) {
             <FileText v-else :size="21" aria-hidden="true" />
             <div class="cloud-info">
               <span class="file-name" :title="file.name">{{ file.name }}</span>
-              <small>{{ size(file.size) }}</small>
+              <small>{{ size(file.size) }}<template v-if="harmony && file.modified"> · {{ timestamp(file.modified) }}</template></small>
+              <button v-if="harmony && !historyName && (versionCounts.get(file.name) ?? 0) > 1" class="secondary" type="button"
+                @click="historyName = file.name">历史版本 · {{ versionCounts.get(file.name) }}</button>
             </div>
             <button v-if="android" class="secondary" type="button" :disabled="Boolean(active)"
               :aria-label="`下载 ${file.name}`" @click="download(file)">下载</button>

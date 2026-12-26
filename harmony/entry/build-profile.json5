@@ -1,1 +1,7 @@
-{"apiType":"stageMode","targets":[{"name":"default"}]}
+{
+  "apiType": "stageMode",
+  "buildOption": {
+    "sourceOption": { "workers": ["./src/main/ets/workers/LanServer.ets"] }
+  },
+  "targets": [{"name":"default"}]
+}

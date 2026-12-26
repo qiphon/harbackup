@@ -5,7 +5,7 @@ import { DownloadCloud } from "@lucide/vue";
 import { nextTick, onMounted, onUnmounted, ref } from "vue";
 import { invoke } from "./diagnostics";
 
-type Task = {id:number; name:string; state:string; done:number; total:number; path:string; mobile:boolean; finished:boolean};
+type Task = {id:number; name:string; state:string; done:number; total:number; path:string; mobile:boolean; finished:boolean; detail?: string};
 const panel = ref<InstanceType<typeof FeaturePanel>>();
 const picker = ref<HTMLInputElement>();
 const link = ref("");
@@ -123,6 +123,7 @@ function status(task: Task) {
       <strong>{{ task.name }}</strong>
       <progress :max="task.total || 1" :value="task.done" :aria-label="task.name" />
       <small>{{ status(task) }} · {{ (task.done/1048576).toFixed(1) }} / {{ (task.total/1048576).toFixed(1) }} MiB</small>
+      <small v-if="task.detail" role="status">{{ task.detail }}</small>
       <small v-if="!task.mobile">{{ task.path }}</small>
       <div>
         <button v-if="task.finished && task.mobile" class="primary" :disabled="busy" @click="run('export',task)">{{ harmony ? "选择位置导出" : "导出到下载目录" }}</button>

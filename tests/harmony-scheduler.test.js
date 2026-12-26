@@ -12,8 +12,14 @@ function setup() {
     if(action==='scanFolder')return ['saved','new','new'].map((name,i)=>({name,index:-i-1}))
   })
   const invoke=vi.fn(async (action,args,guard)=>{
-    if(action==='list_file_backups')return {has_more:!args.offset,names:args.offset?['saved']:[]}
-    if(action==='upload_backup_file')await guard()
+    if(action==='list_file_backups')return {has_more:!args.offset,versions:args.offset?['saved.v1']:[]}
+    if(action==='upload_backup_file'){
+      await guard()
+      const key=args.name+'.v1'
+      if(args.versions.has(key)) return null
+      args.versions.add(key)
+      return key
+    }
   })
   const scheduler=createScheduler(native,storage,invoke)
   const run=(mode,folder='Backup')=>scheduler.configure({mode,folder})
@@ -27,7 +33,7 @@ it('defaults to Wi-Fi, deduplicates all pages and rechecks hourly only in foregr
   setWifi(true)
   vi.advanceTimersByTime(60000)
   expect((await run()).message).toContain('上传 1 · 跳过 2 · 失败 0')
-  expect(invoke).toHaveBeenLastCalledWith('upload_backup_file',{index:-2,name:'new',folder:'Backup'},expect.any(Function))
+  expect(invoke).toHaveBeenCalledWith('upload_backup_file',{index:-2,name:'new',folder:'Backup',versions:expect.any(Set)},expect.any(Function))
   invoke.mockClear()
   await run()
   vi.advanceTimersByTime(3600000)
@@ -36,7 +42,7 @@ it('defaults to Wi-Fi, deduplicates all pages and rechecks hourly only in foregr
   expect(invoke).not.toHaveBeenCalled()
   vi.stubGlobal('document',{hidden:false})
   await run()
-  expect(invoke).toHaveBeenCalledTimes(3)
+  expect(invoke).toHaveBeenCalledTimes(5)
 })
 it('allows explicit mobile opt-in, stops on account or destination change',async()=>{
   const {run,scheduler}=setup()

@@ -2,6 +2,7 @@
 import FeaturePanel from "./FeaturePanel.vue";
 import { RefreshCw } from "@lucide/vue";
 import { invoke, record } from "./diagnostics";
+import { sampleTransfers, formatBytes, type Transfer } from "./transferRates";
 import { computed, onMounted, onUnmounted, ref, watch } from "vue";
 
 type Progress = { route?: string; active?: number; networkBytes?: number; reused?: number; phase?: string; downloaded?: number; message?: string };
@@ -16,17 +17,23 @@ const received = ref(0);
 const reused = ref(0);
 const route = ref("");
 const active = ref<number>();
-const rate = ref(0);
-let sample: { at: number; bytes: number } | undefined;
+const samples = ref<Transfer[]>([]);
+const rate = computed(() => samples.value[0]?.rate ?? 0);
+const eta = computed(() => samples.value[0]?.eta);
 
 function measure(status: Progress) {
   route.value = status.route ?? "";
   active.value = status.active;
   const bytes = status.networkBytes ?? status.downloaded;
-  const at = performance.now();
-  rate.value = sample && bytes != null && at > sample.at
-    ? Math.max(0, (bytes - sample.bytes) * 1000 / (at - sample.at)) : 0;
-  sample = bytes == null ? undefined : { at, bytes };
+  if (bytes == null || !update.value || status.phase !== "running") {
+    samples.value = [];
+    return;
+  }
+  // Keep retry traffic in the throughput counter, and cached bytes out of it.
+  const remaining = Math.max(0, update.value.size - (status.downloaded ?? bytes));
+  const job = { id: update.value.build, kind: "升级", name: update.value.tag,
+    state: "进行中", done: bytes, total: bytes + remaining };
+  samples.value = sampleTransfers([job], samples.value, performance.now());
 }
 const background = ref(false);
 const percent = computed(() => update.value?.size
@@ -72,7 +79,7 @@ async function poll() {
     if (update.value.downloadOnly) {
       canCancel.value = status.phase === "running";
       message.value = status.phase === "verifying" ? "正在校验 SHA-256…"
-        : status.phase === "saving" ? "请选择保存位置。" : "";
+        : status.phase === "saving" ? "请选择保存位置。" : status.message ?? "";
       return;
     }
     message.value = status.phase === "paused" ? "系统已暂停，等待网络恢复或重试…"
@@ -206,7 +213,7 @@ function later() {
 async function install() {
   if (update.value?.phase) { await check(); return; }
   if (!update.value || downloading.value || checking.value) return;
-  received.value = 0;
+  received.value = reused.value = 0;
   const current = session;
   canCancel.value = !!update.value.downloadOnly;
   watchProgress();
@@ -254,12 +261,14 @@ async function install() {
       <template v-if="update">
         <strong>发现新版 {{ update.tag }}</strong>
         <section v-if="downloading" class="download-progress">
-          <small v-if="reused">增量更新 · 复用 {{ mb(reused) }} MB，本次需下载 {{ mb(update.size - reused) }} MB</small>
+          <small v-if="reused && update.downloadOnly">已复用 {{ mb(reused) }} MB 的下载缓存</small>
+          <small v-else-if="reused">增量更新 · 复用 {{ mb(reused) }} MB，本次需下载 {{ mb(update.size - reused) }} MB</small>
           <div><strong>{{ percent }}%</strong><span>{{ mb(received) }} / {{ mb(update.size) }} MB</span></div>
           <small v-if="route">下载线路 · {{ route }}</small>
           <small v-if="active != null || rate">
-            {{ rate >= 1048576 ? mb(rate) + ' MB/s' : Math.round(rate / 1024) + ' KB/s' }}
-            · {{ active == null ? '系统下载' : active + ' 路并发' }}
+            {{ formatBytes(rate) }}/s
+            <template v-if="!update.downloadOnly">· {{ active == null ? '系统下载' : active + ' 路并发' }}</template>
+            <template v-if="eta">· 约剩 {{ eta < 60 ? eta + ' 秒' : Math.ceil(eta / 60) + ' 分钟' }}</template>
             <template v-if="!update.downloadOnly && !update.tag.startsWith('Actions #')">· 复用率 {{ (100 * reused / update.size).toFixed(1) }}%</template>
           </small>
           <progress :value="received" :max="update.size" aria-label="升级包下载进度" />

@@ -233,7 +233,8 @@ async function receive(call,src,id,task,commit) {
       idle=0
       if (position===partBytes.length) {
         check(equalBytes(sha1(partBytes),src.meta.pieces.subarray(part*20,part*20+20)))
-        await commit(partBytes)
+        try { await commit(partBytes) }
+        catch { throw new CommitError() }
         if (task.done===task.total) return
         partBytes=undefined
         position=requested=0
@@ -242,6 +243,9 @@ async function receive(call,src,id,task,commit) {
   }
   throw '节点未响应'
 }
+
+// A local write failure cannot be fixed by downloading the same piece from a new peer.
+export class CommitError extends Error {}
 
 export async function transfer(call,src,task,commit,active) {
   const peerId=join(encode('-AB1000-'),random(12))
@@ -260,7 +264,10 @@ export async function transfer(call,src,task,commit,active) {
         await call('connect',peer)
         await receive(call,src,peerId,task,commit)
         return
-      } catch { /* Continue with the next peer at the last verified piece. */ }
+      } catch (error) {
+        if (error instanceof CommitError) throw error
+        // Other failures may be specific to this peer.
+      }
       finally { await call('close').catch(()=>{}) }
     }
   }

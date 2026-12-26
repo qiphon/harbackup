@@ -12,14 +12,14 @@ import DriveThumbnail from "./DriveThumbnail.vue";
 import MediaLoading from "./MediaLoading.vue";
 import { computed, nextTick, onMounted, onUnmounted, ref } from "vue";
 
-type Entry = { id: string; name: string; folder: boolean; size: number };
+type Entry = { id: string; name: string; folder: boolean; size: number; archivedName?: string };
 const props = defineProps<{ gallery?: { directory: string; files: Omit<Entry, "folder">[]; id: string } }>();
 const emit = defineEmits<{ dismiss: [] }>();
 function dismiss() {
   close();
   if (props.gallery) emit("dismiss");
 }
-type Stream = { ticket: string; url: string; native_video?: boolean };
+type Stream = { ticket: string; url: string; native_video?: boolean; segmented?: boolean };
 const items = ref<Entry[]>([]);
 const directory = ref("/");
 const more = ref(false);
@@ -43,23 +43,35 @@ function cancelDelete() {
   removal.value = undefined;
 }
 
-async function confirmDelete() {
+async function confirmDelete(archive = false) {
   const file = removal.value;
   if (!file || deleting.value) return;
   deleting.value = true;
   try {
-    await invoke("drive_delete", { directory: directory.value, id: file.id, name: file.name, folder: !!file.folder });
+    await invoke(archive ? "drive_archive" : "drive_delete", { directory: directory.value, id: file.id, name: file.name, folder: !!file.folder });
     if (disposed) return;
     items.value = items.value.filter(item => item.id !== file.id);
     offset = Math.max(0, offset - 1);
     await load(directory.value);
-    message.value = "已删除 " + file.name + (message.value ? "。刷新失败，请重新加载目录。" : "");
+    message.value = (archive ? "已在原目录标记为已回收，可随时还原 " : "已删除 ") + file.name + (message.value ? "。刷新失败，请重新加载目录。" : "");
   } catch (error) {
     message.value = String(error);
   } finally {
     deleting.value = false;
     cancelDelete();
   }
+}
+async function restoreFile(file: Entry) {
+  if (!file.archivedName || loading.value || deleting.value || saving.value) return;
+  deleting.value = true;
+  try {
+    await invoke("drive_restore", {directory:directory.value, id:file.id, name:file.name, folder:file.folder});
+    if (!disposed) {
+      await load(directory.value);
+      if (!message.value) message.value = "已还原 " + file.archivedName;
+    }
+  } catch (err) { message.value = String(err); }
+  finally { deleting.value = false; }
 }
 const cache = ref<{ ticket: string; done: number; total: number; start?: () => void }>();
 const preview = ref<Stream & { file: Entry }>();
@@ -221,7 +233,7 @@ function mediaError(player: HTMLMediaElement | null) {
   const code = player.error?.code;
   if (code === 1) return; // User abort or a superseded resource.
   const reason = code === 2 ? "network" : code === 3 ? "decode" : code === 4 ? "unsupported" : "unknown";
-  if (!refreshed && code !== 3) {
+  if (!refreshed && (code !== 3 || current.segmented)) {
     record("media_player", "retry", { step:"load", reason });
     refreshed = true;
     if (player.currentTime > 0) resumeAt = player.currentTime;
@@ -268,6 +280,12 @@ function fail(reason: string) {
 function watchBuffer() {
   clearTimeout(timer);
   timer = setTimeout(() => {
+    if (preview.value?.segmented && !refreshed) {
+      refreshed = true;
+      if (media.value?.currentTime) resumeAt = media.value.currentTime;
+      void open(preview.value.file, true, true);
+      return;
+    }
     if (preview.value?.native_video) {
       record("media_player", "paused", { step:"buffer", reason:"timeout" });
       ready();
@@ -275,7 +293,7 @@ function watchBuffer() {
       playbackNotice.value = "视频缓冲较慢，可继续等待或手动选择系统播放器。";
     }
     else fail("缓冲超时，请检查网络后重试。");
-  }, preview.value && kind(preview.value.file) === "video" ? 300_000 : 30_000);
+  }, preview.value?.segmented ? 18000 : preview.value && kind(preview.value.file) === "video" ? 300_000 : 30_000);
 }
 function bufferedEnd() {
   const ranges = media.value?.buffered;
@@ -316,7 +334,7 @@ async function open(file: Entry, retry = false, automatic = false) {
   message.value = "";
   timer = setTimeout(() => fail("获取网盘链接超时，请重试。"), 310_000);
   try {
-    const result = await invoke<string | Stream>("drive_preview", { directory: directory.value, id: file.id });
+    const result = await invoke<string | Stream>("drive_preview", { directory: directory.value, id: file.id, ...(harmony && automatic ? {direct:true} : {}) });
     const ticket = typeof result === "string" ? result : result.ticket;
     if (disposed || current !== attempt) return release(ticket);
     clearTimeout(timer);
@@ -397,11 +415,13 @@ onUnmounted(() => { disposed = true; close(); });
           <button class="entry" data-entry :disabled="loading || kind(file) === 'file'" @click="open(file)">
             <DriveThumbnail v-if="kind(file) === 'photo'" :directory="directory" :id="file.id" />
             <component v-else :is="{folder: Folder, photo: Image, video: Film, audio: Music, file: File}[kind(file)]" :size="23"/>
-            <span class="entry-info"><span class="file-name" :title="file.name">{{ file.name }}</span><small>{{ file.folder ? "文件夹" : size(file.size) }}
+            <span class="entry-info"><span class="file-name" :title="file.name">{{ file.archivedName ? "已回收 · " + file.archivedName : file.name }}</span><small>{{ file.folder ? "文件夹" : size(file.size) }}
               {{ playable(file) ? " · 播放" : kind(file) === "photo" ? " · 预览" : "" }}</small></span>
           </button>
           <button v-if="!file.folder" class="file-action" :disabled="!!saving"
             :aria-label="'下载 ' + file.name" title="下载" @click="download(file)"><Download :size="14" aria-hidden="true"/></button>
+          <button v-if="harmony && file.archivedName" class="secondary" :disabled="!!saving || deleting || loading"
+            :aria-label="'还原 ' + file.archivedName" @click="restoreFile(file)">还原</button>
           <button class="file-action remove" :disabled="loading || !!saving || deleting"
             :aria-label="'删除 ' + file.name" title="删除" @click="askDelete(file)"><Trash2 :size="14" aria-hidden="true"/></button>
         </article>
@@ -462,11 +482,14 @@ onUnmounted(() => { disposed = true; close(); });
     <dialog v-if="removal" ref="confirmBox" aria-labelledby="remove-title" @cancel.prevent="cancelDelete">
       <strong id="remove-title">删除百度网盘{{ removal.folder ? "文件夹" : "文件" }}？</strong>
       <p>{{ directory === "/" ? "" : directory }}/{{ removal.name }}</p>
-      <p v-if="removal.folder">将同时删除此文件夹内的所有文件和子文件夹。本地文件会保留。</p>
+      <p v-if="harmony && !removal.archivedName">选择可恢复删除会在原目录重命名并保留文件，占用网盘空间。点击已回收项旁的「还原」即可恢复原名。</p>
+      <p v-if="harmony">直接删除{{ removal.folder ? "会同时删除所有子项，" : "后" }}无法在应用内还原。本地文件会保留。</p>
+      <p v-else-if="removal.folder">将同时删除此文件夹内的所有文件和子文件夹。本地文件会保留。</p>
       <p v-else>仅删除网盘中的文件，本地文件会保留。</p>
       <footer>
         <button autofocus :disabled="deleting" @click="cancelDelete">取消</button>
-        <button class="remove" :disabled="deleting" @click="confirmDelete">{{ deleting ? "正在删除…" : removal.folder ? "确认删除文件夹" : "确认删除" }}</button>
+        <button v-if="harmony && !removal.archivedName" class="primary" :disabled="deleting" @click="confirmDelete(true)">可恢复删除</button>
+        <button class="remove" :disabled="deleting" @click="confirmDelete()">{{ deleting ? "正在删除…" : harmony ? "直接删除" : removal.folder ? "确认删除文件夹" : "确认删除" }}</button>
       </footer>
     </dialog>
   </section>
@@ -477,7 +500,8 @@ onUnmounted(() => { disposed = true; close(); });
 .remove { color: var(--destructive); background: var(--danger-muted); }
 dialog { width: min(360px, 90vw); box-sizing: border-box; color: var(--foreground); background: var(--card); border: 1px solid var(--border); border-radius: var(--radius); overflow-wrap: anywhere; }
 dialog::backdrop { background: #0008; }
-dialog footer button { margin-left: 0; }
+dialog footer { flex-wrap: wrap; }
+dialog footer button { margin-left: 0; flex-grow: 1; }
 .entry-info { flex: 1 1 0%; width: 0; min-width: 0; overflow: hidden; }
 .entry-info small { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .file-action { flex: none; width: 40px; min-height: 44px; padding: 0; box-shadow: none; }

@@ -4,22 +4,12 @@ import { socket, connection } from '@kit.NetworkKit';
 import { picker, fileIo as fs } from '@kit.CoreFileKit';
 import { util, buffer } from '@kit.ArkTS';
 import { asset } from '@kit.AssetStoreKit';
+import worker, { MessageEvents } from '@ohos.worker';
+import { LanArgs, LanEvent, LanJob, LanReply, privateIp } from './LanProtocol';
 
-interface LanArgs {
-  op: string;
-  id: string;
-  ip: string;
-  port: number;
-  data: string;
-  name: string;
-  offset: number;
-  temporary: boolean;
-}
-interface LanEvent {
-  kind: string;
-  id: string;
-  ip: string;
-  data: string;
+interface Pending {
+  resolve: (value: number) => void;
+  reject: (error: Error) => void;
 }
 interface Adapter {
   ip: string;
@@ -29,13 +19,7 @@ interface Adapter {
 interface LocalAddress {
   port: number;
   discovery: boolean;
-}
-
-function privateIp(ip: string): boolean {
-  if (!/^(10\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.|169\.254\.)/.test(ip)) return false;
-  const parts = ip.split('.');
-  return parts.length === 4 && parts.every((part: string) =>
-    /^\d{1,3}$/.test(part) && Number(part).toString() === part && Number(part) < 256);
+  direct: boolean;
 }
 
 const b64 = new util.Base64Helper();
@@ -47,10 +31,11 @@ export class Lan {
   private context: common.UIAbilityContext;
   private controller: webview.WebviewController;
   private ip: string = '';
-  private server?: socket.TCPSocketServer;
-  private bound: string = '';
+  private server?: worker.ThreadWorker;
+  private jobs: Map<number, Pending> = new Map();
+  private seq: number = 0;
   private udp?: socket.UDPSocket;
-  private sockets: Map<string, socket.TCPSocketConnection | socket.TCPSocket> = new Map();
+  private sockets: Map<string, socket.TCPSocket> = new Map();
   private idle: Map<string, number> = new Map();
   private pending: number = 0;
   private epoch: number = 0;
@@ -69,6 +54,10 @@ export class Lan {
   }
 
   private drop(id: string): void {
+    if (id.startsWith('rx-')) {
+      this.dispatch('close', id).catch(() => {});
+      return;
+    }
     const peer = this.sockets.get(id);
     if (peer === undefined) return;
     this.sockets.delete(id);
@@ -82,7 +71,7 @@ export class Lan {
     this.idle.set(id, setTimeout(() => this.drop(id), 65000));
   }
 
-  private watch(peer: socket.TCPSocketConnection | socket.TCPSocket, id: string, incoming: boolean): void {
+  private watch(peer: socket.TCPSocket, id: string): void {
     if (!this.ip || this.sockets.size >= 48 || this.sockets.has(id)) {
       peer.close().catch(() => {});
       return;
@@ -106,7 +95,7 @@ export class Lan {
       this.touch(id);
       const bytes = new Uint8Array(msg.message);
       for (let i = 0; i < bytes.length; i += limit) {
-        this.emit(incoming ? 'incoming' : 'reply', id, ip,
+        this.emit('reply', id, ip,
           b64.encodeToStringSync(bytes.slice(i, i + limit)));
       }
     });
@@ -128,25 +117,59 @@ export class Lan {
     return list;
   }
 
-  private async start(ip: string): Promise<LocalAddress> {
-    if (this.ip || !(await this.adapters()).some((a: Adapter) => a.ip === ip)) throw new Error('network');
-    const epoch = ++this.epoch;
-    if (this.server !== undefined && this.bound !== ip) throw new Error('restart');
-    if (this.server === undefined) {
-      const server = socket.constructTCPSocketServerInstance();
-      server.on('connect', (peer: socket.TCPSocketConnection) => {
-        if (server !== this.server) {
-          peer.close().catch(() => {});
-          return;
-        }
-        this.watch(peer, util.generateRandomUUID(), true);
-      });
-      await server.listen({ address: ip, port: 45873 });
-      this.server = server;
-      this.bound = ip;
+  private dispatch(op: string, id: string = '', ip: string = '', data: string = '', until: number = 0): Promise<number> {
+    return new Promise<number>((resolve, reject) => {
+      const server = this.server;
+      if (!server) {
+        reject(new Error('stopped'));
+        return;
+      }
+      const seq = ++this.seq;
+      const job: LanJob = { seq, op, id, ip, data, until };
+      this.jobs.set(seq, { resolve, reject });
+      try { server.postMessage(job); }
+      catch {
+        this.jobs.delete(seq);
+        reject(new Error('server'));
+      }
+    });
+  }
+
+  private release(server: worker.ThreadWorker, exited: boolean = false): void {
+    if (this.server !== server) return;
+    this.server = undefined;
+    this.jobs.forEach((job: Pending) => job.reject(new Error('stopped')));
+    this.jobs.clear();
+    if (!exited) {
+      try { server.terminate(); } catch {}
     }
-    const address = await this.server.getLocalAddress();
-    if (epoch !== this.epoch || !address.port) throw new Error('stopped');
+  }
+
+  private async start(ip: string, code: string): Promise<LocalAddress> {
+    const epoch = this.epoch;
+    if (!(await this.adapters()).some((a: Adapter) => a.ip === ip) ||
+      this.ip || this.server || epoch !== this.epoch) throw new Error('network');
+    const server = new worker.ThreadWorker('entry/ets/workers/LanServer.ets');
+    this.server = server;
+    server.onmessage = (msg: MessageEvents) => {
+      if (this.server !== server) return;
+      const reply = msg.data as LanReply;
+      const e = reply.event;
+      if (e) {
+        if (!this.ip || (e.kind === 'incoming' && this.pending + e.data.length > 16777216)) this.drop(e.id);
+        else this.emit(e.kind, e.id, e.ip, e.data);
+        return;
+      }
+      const job = this.jobs.get(reply.seq);
+      this.jobs.delete(reply.seq);
+      if (!job) return;
+      if (reply.result < 0) job.reject(new Error('server'));
+      else job.resolve(reply.result);
+    };
+    server.onerror = () => this.release(server);
+    server.onexit = () => this.release(server, true);
+    const port = await this.dispatch('start', this.context.cacheDir, ip, code);
+    if (epoch !== this.epoch || !port) throw new Error('stopped');
     this.ip = ip;
     const udp = socket.constructUDPSocketInstance();
     try {
@@ -163,23 +186,23 @@ export class Lan {
     } catch {
       await udp.close().catch(() => {});
     }
-    const result: LocalAddress = { port: address.port, discovery: this.udp !== undefined };
+    if (epoch !== this.epoch) throw new Error('stopped');
+    const result: LocalAddress = { port, discovery: this.udp !== undefined, direct: true };
     return result;
   }
 
   private async stop(): Promise<boolean> {
     this.epoch++;
     this.ip = '';
-    this.sockets.forEach((_peer: socket.TCPSocketConnection | socket.TCPSocket, id: string) => this.drop(id));
+    this.sockets.forEach((_peer: socket.TCPSocket, id: string) => this.drop(id));
     const udp = this.udp;
     this.udp = undefined;
-    if (udp) await udp.close().catch(() => {});
-    // API 12–19 keep a dormant listener, rejecting all connections until restarted.
-    if (this.server && typeof this.server.close === 'function') {
-      await this.server.close();
-      this.server = undefined;
-      this.bound = '';
+    const server = this.server;
+    if (server) {
+      await this.dispatch('stop').catch(() => {});
+      this.release(server);
     }
+    if (udp) await udp.close().catch(() => {});
     return true;
   }
 
@@ -254,7 +277,8 @@ export class Lan {
     const a = input as LanArgs;
     switch (a.op) {
       case 'interfaces': return this.adapters();
-      case 'start': return this.start(a.ip);
+      case 'start': return this.start(a.ip, a.data);
+      case 'grant': case 'revoke': return this.dispatch(a.op, a.id, a.ip, '', a.until);
       case 'stop': return this.stop();
       case 'trust': case 'forget': case 'key': return this.secret(a);
       case 'close': this.drop(a.id); return true;
@@ -262,7 +286,7 @@ export class Lan {
         if (!this.ip || !privateIp(a.ip) || a.ip === this.ip || a.ip.endsWith('.255') ||
           !Number.isInteger(a.port) || a.port < 1 || a.port > 65535) throw new Error('address');
         const peer = socket.constructTCPSocketInstance();
-        this.watch(peer, a.id, false);
+        this.watch(peer, a.id);
         if (!this.sockets.has(a.id)) throw new Error('busy');
         try {
           await peer.bind({ address: this.ip, port: 0 });
@@ -274,8 +298,10 @@ export class Lan {
         return true;
       }
       case 'send': {
+        if (a.data.length > 349528) throw new Error('size');
+        if (a.id.startsWith('rx-')) return this.dispatch('send', a.id, '', a.data);
         const peer = this.sockets.get(a.id);
-        if (peer === undefined || a.data.length > 349528) throw new Error('peer');
+        if (peer === undefined) throw new Error('peer');
         this.touch(a.id);
         await peer.send({ data: b64.decodeSync(a.data).buffer });
         return true;

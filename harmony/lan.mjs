@@ -51,22 +51,33 @@ export function createLan(native,storage,devices,name){
     return s?'active':'waiting'
   }
   function peers(s){ return [...s.peers.values()] }
+  function revoke(s,grant){
+    if(s.direct && grant) void call('revoke',{id:grant}).catch(()=>{})
+  }
   function drop(s,p,pause){
     if(!p||s.peers.get(p.link)!==p) return
     cancelInput(p)
     s.peers.delete(p.link)
+    revoke(s,p.grant)
     s.room.cancel(p)
     if(s.screen?.peer===p) s.screen=undefined
     if(pause&&p.trustId) s.paused.add(p.trustId)
   }
-  function remember(s,p) {
-    for(const old of peers(s)){
-      if(old.ip===p.ip&&old.port===p.port || p.trustId&&old.trustId===p.trustId) drop(s,old,false)
+  async function remember(s,p) {
+    if(s.direct) await call('grant',{id:p.grant,ip:p.ip,until:0})
+    try{
+      if(!s.alive || (p.trustId && (s.paused.has(p.trustId)||!trusts(storage).some(t=>t.id===p.trustId)))) throw 410
+      for(const old of peers(s)){
+        if(old.ip===p.ip&&old.port===p.port || p.trustId&&old.trustId===p.trustId) drop(s,old,false)
+      }
+      if(s.peers.size>=32) throw 429
+      const recent=[{ip:p.ip,name:p.name},...devices().filter(d=>d.ip!==p.ip||d.name!==p.name)]
+      storage.setItem('lan.known',JSON.stringify(recent.slice(0,32)))
+      s.peers.set(p.link,p)
+    }catch(error){
+      revoke(s,p.grant)
+      throw error
     }
-    if(s.peers.size>=32) throw 429
-    const recent=[{ip:p.ip,name:p.name},...devices().filter(d=>d.ip!==p.ip||d.name!==p.name)]
-    storage.setItem('lan.known',JSON.stringify(recent.slice(0,32)))
-    s.peers.set(p.link,p)
   }
   function find(s,grant,ip){
     const p=peers(s).find(p=>p.grant===grant&&p.ip===ip)
@@ -114,7 +125,7 @@ export function createLan(native,storage,devices,name){
       device:{...endpoint(ip,data.port),name:data.name},time:Date.now()})
   }
   async function resume(s,row){
-    if(!row.dial||s.paused.has(row.id)||s.dialing.has(row.id)||s.dialing.size>=4) return
+    if(!row.dial||s.paused.has(row.id)||s.dialing.has(row.id)) return
     if(peers(s).some(p=>p.missed<2&&(p.trustId===row.id||p.ip===row.ip&&p.port===row.port))) return
     s.dialing.add(row.id)
     try{
@@ -126,6 +137,22 @@ export function createLan(native,storage,devices,name){
       }
     }finally{s.dialing.delete(row.id)}
   }
+  // A slow batch keeps its place across ticks. Refill each of the four
+  // slots as it finishes, skipping any peer revoked while waiting.
+  function reconnect(s){
+    if(s.reconnecting) return
+    const queue=trusts(storage).filter(row=>row.dial)
+    if(!queue.length) return
+    s.reconnecting=true
+    const run=async()=>{
+      while(s.alive && queue.length){
+        const row=queue.shift()
+        if(trusts(storage).some(t=>t.dial&&t.id===row.id)) await resume(s,row)
+      }
+    }
+    void Promise.all(Array.from({length:Math.min(4,queue.length)},run))
+      .finally(()=>{s.reconnecting=false})
+  }
   async function heartbeat(s,p){
     if(p.checking) return
     p.checking=true
@@ -134,9 +161,22 @@ export function createLan(native,storage,devices,name){
     if(result?.status===204) p.missed=0
     else if(result?.status===410||++p.missed>=24) drop(s,p,false)
   }
+  async function rebind(s){
+    if(!s.network||s.rebinding||preference()!==s.network) return
+    s.rebinding=true
+    try{
+      const list=await adapters()
+      if(!s.alive||current!==s||preference()!==s.network||list.some(a=>a.ip===s.ip&&networkKey(a)===s.network)) return
+      const next=list.find(a=>networkKey(a)===s.network)
+      // Let completed receipts finish their atomic rename and history entry.
+      // A new address gets a fresh listener, code, PIN and authenticated links.
+      if(next && !s.transport.committing()) await start(true,s.name,next.ip,s.network)
+    }finally{s.rebinding=false}
+  }
   function update(s){
     if(!s.alive) return
     if(s.receive&&!s.room.temporaryLink()){
+      revoke(s,s.receive.grant)
       s.receive=undefined
       if(!s.enabled) {void stop().catch(()=>{});return}
     }
@@ -145,29 +185,32 @@ export function createLan(native,storage,devices,name){
     announce(s,s.broadcast,s.packet)
     for(const peer of peers(s)) void heartbeat(s,peer)
     if(s.tick++%3===0){
-      for(const row of trusts(storage)) void resume(s,row)
+      reconnect(s)
+      if(s.tick>1) void rebind(s).catch(()=>{})
       for(const ip of new Set(devices().map(d=>d.ip))) if(ip!==s.ip) announce(s,ip,probe)
     }
   }
   async function start(enabled,username,localIp,resuming){
     if(starting) throw '正在开启共享'
     if(!validName(username)) throw '请输入有效的用户名，最多 96 字节'
-    if(current) await stop()
     starting=true
     const attempt=++serial
+    const paused=resuming&&current?current.paused:new Set()
     try{
+      if(current) await stop(false)
       const list=await adapters()
       const adapter=localIp?list.find(row=>row.ip===localIp):list[0]
       if(resuming && (resuming!==networkKey(adapter)||resuming!==preference()||attempt!==serial)) return
       if(!adapter||attempt!==serial) throw '请先连接局域网'
       const ip=adapter.ip
       endpoint(ip,45873)
-      const {port,discovery}=await call('start',{ip})
+      const code=token().slice(0,12)
+      const {port,discovery,direct}=await call('start',{ip,data:enabled?code:''})
       if(attempt!==serial || (resuming&&preference()!==resuming)) throw '启动已取消'
       endpoint(ip,port)
       const s={alive:true,enabled,ip,network:networkKey(adapter),address:ip+':'+port,name:username,discovery,
-        code:token().slice(0,12),pin:token().slice(0,12),nearby:new Map(),peers:new Map(),clipboard:null,
-        paused:new Set(),dialing:new Set(),tick:0,nextReply:0,broadcast:broadcast(ip,adapter.prefix),
+        code,direct,pin:token().slice(0,12),nearby:new Map(),peers:new Map(),clipboard:null,
+        paused,dialing:new Set(),tick:0,nextReply:0,broadcast:broadcast(ip,adapter.prefix),
         packet:encode(JSON.stringify({protocol,name:username,port}))}
       s.transport=createTransport(call,r=>route(s,r),r=>s.room.receive(r),(ip,data)=>receiveBeacon(s,ip,data))
       s.room=room(s,call,storage,s.transport,(grant,ip)=>find(s,grant,ip),log)
@@ -186,8 +229,8 @@ export function createLan(native,storage,devices,name){
       throw error
     }finally{starting=false}
   }
-  async function stop(){
-    serial++
+  async function stop(invalidate=true){
+    if(invalidate) serial++
     const s=current
     current=undefined
     if(s){
@@ -247,10 +290,30 @@ export function createLan(native,storage,devices,name){
       case 'lan_status': return s?.room.temporaryLink()?'http://'+s.address+'/'+s.receive.grant:null
       case 'lan_start': {
         const receiver=s||await start(false,name())
-        receiver.receive={grant:token(),until:Date.now()+900000}
+        const grant=token(),until=Date.now()+900000
+        revoke(receiver,receiver.receive?.grant)
+        receiver.receive={grant,until}
+        if(receiver.direct){
+          try{
+            await call('grant',{id:grant,ip:'',until})
+            if(!receiver.alive||receiver.receive?.grant!==grant) throw '接收已关闭'
+          }catch(error){
+            if(receiver.receive?.grant===grant){
+              receiver.receive=undefined
+              if(!receiver.enabled&&receiver.alive) await stop()
+            }
+            throw error
+          }
+        }
         return invoke('lan_status')
       }
-      case 'lan_stop': if(s){s.receive=undefined;if(!s.enabled) await stop()}return
+      case 'lan_stop':
+        if(s){
+          revoke(s,s.receive?.grant)
+          s.receive=undefined
+          if(!s.enabled) await stop()
+        }
+        return
     }
     if(!s?.enabled) throw '请先开启共享'
     const peer=s.peers.get(a.link)

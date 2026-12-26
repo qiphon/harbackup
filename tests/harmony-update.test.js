@@ -71,3 +71,11 @@ it('rejects fork, mismatched origin, PR, failed build, expired artifact and inva
   native.mockRejectedValueOnce(Error('digest'))
   await expect(save(selected.build)).rejects.toContain('校验')
 })
+
+it('shows the native verification failure when the bridge rejects a download', async()=>{
+  const {check,save,native}=setup()
+  const choice=await check()
+  native.mockRejectedValueOnce(Error('bridge'))
+    .mockResolvedValueOnce({phase:'failed',message:'升级包校验失败，请重新下载。'})
+  await expect(save(choice.build)).rejects.toBe('升级包校验失败，请重新下载。')
+})

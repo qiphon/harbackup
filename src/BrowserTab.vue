@@ -11,13 +11,14 @@ import CloudRestore from "./CloudRestore.vue";
 import { type Bookmark, updateBookmarks, parseBookmarks, validateUrl } from "./bookmarks";
 import { computed, onMounted, onUnmounted, ref, watch } from "vue";
 
-type DownloadRecord = { id: string; name: string; status: "downloading" | "saving" | "cancelled" | "saved" | "failed"; detail: string; received: number; total: number | null };
+type DownloadRecord = { id: string; name: string; status: "downloading" | "saving" | "cancelled" | "saved" | "failed" | "expired"; detail: string; received: number; total: number | null };
 function size(bytes: number) {
   if (bytes < 1024) return bytes + " B";
   if (bytes < 1048576) return (bytes / 1024).toFixed(1) + " KB";
   return (bytes / 1048576).toFixed(1) + " MB";
 }
 function label(d: DownloadRecord) {
+  if (d.status === "expired") return "已清理";
   if (d.status === "cancelled") return "已中断";
   if (d.status === "saving") return "正在保存";
   if (d.status === "saved") return "已保存";
@@ -83,6 +84,8 @@ function setHome(value: string) {
 const opening = ref(false);
 const error = ref("");
 const downloads = ref<DownloadRecord[]>([]);
+let refreshVersion = 0;
+let polling = false;
 const downloadNote = computed(() => {
   const active = downloads.value.filter(item => item.status === "downloading" || item.status === "saving").length;
   return active ? active + " 项进行中" : downloads.value.length + " 项";
@@ -106,10 +109,16 @@ async function changeDownload(id: string, retry = false) {
 }
 
 async function refresh() {
+  const version = ++refreshVersion;
+  polling = true;
   try {
-    downloads.value = await invoke<DownloadRecord[]>("browser_downloads");
+    const items = await invoke<DownloadRecord[]>("browser_downloads");
+    if (version !== refreshVersion || !Array.isArray(items)) return;
+    downloads.value = items;
   } catch {
-    error.value = "无法读取下载记录。";
+    if (version === refreshVersion) error.value = "无法读取下载记录。";
+  } finally {
+    if (version === refreshVersion) polling = false;
   }
 }
 const bookmarks = ref<Bookmark[]>([]);
@@ -186,9 +195,9 @@ onMounted(() => {
   window.addEventListener("focus", loadBookmarks);
   window.addEventListener("bookmarks-restored", loadBookmarks);
   void refresh();
-  timer = setInterval(refresh, 1000);
+  timer = setInterval(() => { if (!polling && !document.hidden) void refresh(); }, 1000);
 });
-onUnmounted(() => { window.removeEventListener("bookmarks-restored", reloadPreferences); window.removeEventListener("homepage-changed", loadHomepage); clearInterval(timer); window.removeEventListener("focus", loadBookmarks); window.removeEventListener("bookmarks-restored", loadBookmarks); });
+onUnmounted(() => { refreshVersion++; window.removeEventListener("bookmarks-restored", reloadPreferences); window.removeEventListener("homepage-changed", loadHomepage); clearInterval(timer); window.removeEventListener("focus", loadBookmarks); window.removeEventListener("bookmarks-restored", loadBookmarks); });
 
 async function openFolder() {
   error.value = "";
@@ -428,7 +437,7 @@ li { display: grid; align-items: center; grid-template-columns: minmax(0,1fr) au
 li + li { border-top: 1px solid var(--border); }
 li span, li button { justify-self: end; }
 li .failed { color: var(--destructive); background: var(--danger-muted); }
-li .cancelled { color: var(--muted-foreground); background: var(--muted); }
+li .cancelled, li .expired { color: var(--muted-foreground); background: var(--muted); }
 li .cancel-download { color: var(--destructive); }
 li button { grid-column: 2; }
 progress { grid-column: 1/-1; }

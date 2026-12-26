@@ -108,7 +108,7 @@ export function room(session,call,storage,transport,findPeer,log) {
     }
     throw 404
   }
-  async function receive({ip,path,headers,size}){
+  async function receive({ip,path,headers,size,localId}){
     const m=/^\/([a-f0-9]{32}\/files|room\/upload)\/([^/?#]+)$/.exec(path)
     if(!m) throw 400
     const browser=m[1]==='room/upload'
@@ -118,7 +118,7 @@ export function room(session,call,storage,transport,findPeer,log) {
       if(!browser) return grantPeer(grant,ip)
       if(!session.enabled||headers['x-room-code']!==session.code) throw 401
     }
-    const peer=check(), item=record(token(),safeName(decodeURIComponent(m[2])),size)
+    const peer=check(), item=record(localId||token(),safeName(decodeURIComponent(m[2])),size)
     const id=item.id
     return {
       async append(bytes,offset){
@@ -127,7 +127,7 @@ export function room(session,call,storage,transport,findPeer,log) {
       },
       async commit(){
         check()
-        if(!size) await call('write',{id,offset:0,data:''})
+        if(!size&&!localId) await call('write',{id,offset:0,data:''})
         await call('commit',{id,offset:size})
         storage.setItem('lan.received',JSON.stringify([item,...history(storage)]))
         if(browser) publish(ip,item.name,item)

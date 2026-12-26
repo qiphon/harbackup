@@ -16,8 +16,10 @@ function device(ip,name,profile={}){
     if(action!=='lan') throw Error(action)
     const {op,id}=a
     switch(op){
-      case 'interfaces': return [{ip,name:'wlan0',prefix:24}]
-      case 'start': return {port:45873,discovery:true}
+      case 'interfaces': return [{ip:profile.ip||ip,name:'wlan0',prefix:24}]
+      case 'start': return {port:45873,discovery:true,direct:!!profile.grants}
+      case 'grant': profile.grants.set(id,a.ip);return
+      case 'revoke': profile.grants.delete(id);return
       case 'stop': self.event=null;return
       case 'announce':
         for(const target of network.values()) if(target!==self&&(a.ip===target.ip||a.ip.endsWith('.255')))
@@ -39,7 +41,7 @@ function device(ip,name,profile={}){
         return
       }
       case 'close': peers.delete(id);return
-      case 'key': return assets.get(id)
+      case 'key': return profile.fetchKey ? profile.fetchKey(id) : assets.get(id)
       case 'trust': assets.set(id,a.data);return
       case 'forget': assets.delete(id);return
       case 'write': {
@@ -256,4 +258,74 @@ it('bounds the entire exchange, aborts outstanding connects and never sends afte
   await expect(transport.request(url,'POST',encode('data'),25)).rejects.toBeTruthy()
   expect(calls).toEqual(['connect','close','connect','close'])
   transport.stop()
+})
+
+
+function enrolled(count){
+  return Array.from({length:count},(_,i)=>({
+    id:String(i+1).padStart(64,'0'),ip:'192.168.1.'+(10+i),name:'peer'+i,port:45873,dial:true
+  }))
+}
+it('fills four reconnect slots fairly, skips revoked peers and cancels queued attempts on stop',async()=>{
+  vi.useFakeTimers()
+  const rows=enrolled(12),seen=[],waiting=[]
+  const profile={data:[['lan.trust',JSON.stringify(rows)]],fetchKey(id){
+    seen.push(id)
+    return new Promise(resolve=>waiting.push(resolve))
+  }}
+  const a=device('192.168.1.2','A',profile)
+  await a.start()
+  await vi.advanceTimersByTimeAsync(30000)
+  expect(seen).toEqual(rows.slice(0,4).map(row=>row.id))
+  await a.invoke('disable_auto_pair',{device:rows[4]})
+  waiting.shift()()
+  await vi.advanceTimersByTimeAsync(0)
+  expect(seen.at(-1)).toBe(rows[5].id)
+  expect(waiting).toHaveLength(4)
+  await a.stop()
+  for(const resolve of waiting) resolve()
+  await vi.advanceTimersByTimeAsync(0)
+  expect(seen).toHaveLength(5)
+})
+
+it('rebinds after a same-network DHCP change only with opt-in, retaining saved receipts',async()=>{
+  vi.useFakeTimers()
+  const saved=[{name:'kept.bin',id:'c'.repeat(32),bytes:15,received_at:123}]
+  const profile={data:[['lan.trust',JSON.stringify(enrolled(1))],['lan.received',JSON.stringify(saved)]]}
+  const a=device('192.168.1.2','A',profile)
+  await a.start()
+  const old=await a.status()
+  profile.ip='192.168.1.15'
+  await vi.advanceTimersByTimeAsync(15000)
+  expect((await a.status()).address).toBe(old.address)
+  profile.ip=a.ip
+  await a.invoke('set_lan_resume',{enabled:true})
+  profile.ip='192.168.2.8'
+  await vi.advanceTimersByTimeAsync(15000)
+  expect(await a.status()).toMatchObject({address:old.address,network_changed:true})
+  profile.ip='192.168.1.16'
+  await vi.advanceTimersByTimeAsync(15000)
+  const current=await a.status()
+  expect(current).toMatchObject({address:profile.ip+':45873',network_changed:false,resume:true})
+  expect(current.pin).not.toBe(old.pin)
+  expect(current.browser_code).not.toBe(old.browser_code)
+  expect(await a.invoke('lan_history')).toEqual(saved)
+})
+
+it('installs native upload grants only after authentication and revokes both on disconnect',async()=>{
+  const left=new Map(),right=new Map()
+  const a=device('192.168.1.2','A',{grants:left}),b=device('192.168.1.3','B',{grants:right})
+  await a.start();await b.start()
+  const [target]=(await a.status()).devices
+  const {pin}=await b.status()
+  const wrong=(pin[0]==='0'?'1':'0')+pin.slice(1)
+  await expect(a.invoke('lan_sharing_connect',{device:target,pin:wrong})).rejects.toBeTruthy()
+  expect(left.size+right.size).toBe(0)
+  await a.invoke('lan_sharing_connect',{device:target,pin})
+  const [{link}]=(await a.status()).connections
+  const [{link:callback}]=(await b.status()).connections
+  expect([...left]).toEqual([[callback.split('/').pop(),b.ip]])
+  expect([...right]).toEqual([[link.split('/').pop(),a.ip]])
+  await a.invoke('lan_sharing_disconnect',{link})
+  expect(left.size+right.size).toBe(0)
 })

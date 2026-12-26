@@ -4,18 +4,19 @@ import { expect, it, vi } from 'vitest'
 import ts from 'typescript'
 
 // Exercise the actual ArkTS download state machine with a simulated ArkWeb delegate.
-function start() {
+function start(existing=[]) {
   const path='harmony/entry/src/main/ets/pages/Downloads.ets'
   const {outputText}=ts.transpileModule(readFileSync(path,'utf8'),{
     compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.CommonJS}
   })
   const callbacks={}, exports={}
   const save=vi.fn().mockResolvedValue(['file://saved'])
-  const fs={open:vi.fn(async()=>({fd:4})),copyFile:vi.fn(),close:vi.fn(),unlink:vi.fn(async()=>{}),
+  const fs={listFile:async()=>existing,open:vi.fn(async()=>({fd:4})),copyFile:vi.fn(),close:vi.fn(),unlink:vi.fn(async()=>{}),
     OpenMode:{WRITE_ONLY:1,TRUNC:2}}
   const resumeDownload=vi.fn()
+  let serial=0
   const modules={
-    '@kit.ArkTS':{util:{generateRandomUUID:()=> 'temp'}},
+    '@kit.ArkTS':{util:{generateRandomUUID:()=> serial++ ? 'temp'+serial : 'temp'}},
     '@kit.ArkWeb':{webview:{
       WebDownloadDelegate:class {
         onBeforeDownload(fn){callbacks.start=fn}
@@ -29,7 +30,7 @@ function start() {
       DocumentSaveOptions:class {},DocumentViewPicker:class {save=save}
     }}
   }
-  runInNewContext(outputText,{exports,require:name=>modules[name]})
+  runInNewContext(outputText,{Date,exports,require:name=>modules[name]})
   const jobs=new exports.Downloads({cacheDir:'/cache'})
   const item={getGuid:()=> 'one',getSuggestedFileName:()=> 'a/b.png',getReceivedBytes:()=>5,
     getTotalBytes:()=>10,getLastErrorCode:()=>42,start:vi.fn(),cancel:vi.fn(),
@@ -67,4 +68,58 @@ it('retries the save dialog without repeating a completed download and closes fa
   await vi.waitFor(()=>expect(jobs.list()[0].status).toBe('saved'))
   expect(fs.unlink).toHaveBeenCalledWith('/cache/web-temp')
   expect(resumeDownload).not.toHaveBeenCalled()
+})
+
+it('cleans only abandoned browser cache entries and expires deferred saves, keeping active jobs',async()=>{
+  const name='web-04c49893-a04d-4d58-8d86-516676bf129c'
+  const {jobs,item,callbacks,save,fs}=start([name,name+'.crdownload','web-settings','unrelated'])
+  const other={...item,getGuid:()=> 'two'}
+  callbacks.start(other)
+  save.mockResolvedValueOnce([])
+  callbacks.finish(item)
+  await vi.waitFor(()=>expect(jobs.list()[1].status).toBe('cancelled'))
+  expect(fs.unlink.mock.calls).toEqual([['/cache/'+name],['/cache/'+name+'.crdownload']])
+  const now=vi.spyOn(Date,'now').mockReturnValue(Date.now()+86400001)
+  try {
+    expect(jobs.list().map(j=>j.status)).toEqual(['downloading','expired'])
+    expect(()=>jobs.retry('one')).toThrow()
+    expect(fs.unlink).toHaveBeenCalledWith('/cache/web-temp')
+    expect(fs.unlink).not.toHaveBeenCalledWith('/cache/web-temp2')
+  } finally { now.mockRestore() }
+})
+
+it('serializes picker dialogs, caps deferred bytes and keeps only recent lightweight history',async()=>{
+  let finish
+  const {jobs,item,callbacks,save,fs}=start()
+  save.mockImplementationOnce(()=>new Promise(resolve=>{finish=resolve}))
+  callbacks.finish(item)
+  const second={...item,getGuid:()=> '2',getReceivedBytes:()=>513*1024*1024}
+  callbacks.start(second)
+  callbacks.finish(second)
+  await vi.waitFor(()=>expect(save).toHaveBeenCalledOnce())
+  save.mockResolvedValueOnce([])
+  finish(['file://saved'])
+  await vi.waitFor(()=>expect(jobs.list().map(j=>j.status)).toEqual(['expired','saved']))
+  expect(fs.unlink).toHaveBeenCalledWith('/cache/web-temp2')
+  for(let i=3;i<=56;i++) {
+    const next={...item,getGuid:()=>String(i)}
+    callbacks.start(next)
+    callbacks.finish(next)
+  }
+  await vi.waitFor(()=>expect(jobs.list()).toHaveLength(48))
+  expect(jobs.list().every(j=>j.status==='saved')).toBe(true)
+  expect(jobs.list().map(j=>j.id)).not.toContain('one')
+})
+
+it('retains a bounded set of saved torrent seeds separately from ordinary history',async()=>{
+  const {jobs,item,callbacks,fs}=start()
+  for(let i=0;i<9;i++) {
+    const next={...item,getGuid:()=>String(i),getSuggestedFileName:()=>i+'.torrent'}
+    callbacks.start(next)
+    callbacks.finish(next)
+  }
+  await vi.waitFor(()=>expect(jobs.list().filter(j=>j.status==='saved')).toHaveLength(8))
+  expect(()=>jobs.seed('0')).toThrow()
+  expect(jobs.seed('8')).toBe('/cache/web-temp10')
+  expect(fs.unlink).toHaveBeenCalledWith('/cache/web-temp2')
 })

@@ -1,5 +1,7 @@
 import { createDownloads } from './bt.mjs'
 import { createUploader } from './backupUpload.mjs'
+import { backupName, revisionKey } from './versions.mjs'
+import { beginTransfer, clearTransfers, transfers } from './transfers.mjs'
 import { createCloudTargets } from './cloud.mjs'
 import { createUpdates } from './update.mjs'
 import { createLan } from './lan.mjs'
@@ -44,13 +46,64 @@ function thumbUrl(meta,item) {
 export function createCommands(native, storage = globalThis.localStorage) {
   let account = {}, pending, generation = 0
   const files = new Map()
+  const thumbnails = new Map()
+  let thumbBytes=0
+  let mediaTicket, openAttempt=0
+  function invalidate(id) {
+    const cached=thumbnails.get(id)
+    if (cached) thumbBytes-=cached.bytes.byteLength
+    thumbnails.delete(id)
+    files.delete(id)
+  }
+  function resetSession() {
+    files.clear()
+    thumbnails.clear()
+    thumbBytes=0
+    clearTransfers()
+    openAttempt++
+    if (mediaTicket) void native('mediaClear').catch(()=>{})
+    mediaTicket=undefined
+    scheduler.stop()
+  }
+  const archived = /^HarBackup-trash-\d{13}-(.+)$/u
   const devices=()=>knownDevices(JSON.parse(storage.getItem('lan.known')||'[]'))
   const upload = createUploader(native, json, () => account, () => generation)
   const cloud = createCloudTargets(native, storage, () => account, upload)
   const downloads = createDownloads(native,storage)
   const updates = createUpdates(native)
   const scheduler = createScheduler(native, storage, invoke, cloud.sync)
-  let loading, refresh
+  let loading, refresh, authError = null
+  let writes = Promise.resolve()
+  const pauseCode = '设备授权码已过期，请重新获取。'
+  function expireCode() {
+    if (pending && Date.now() >= pending.deadline) {
+      pending = undefined
+      authError = pauseCode
+    }
+  }
+  async function pollDevice() {
+    expireCode()
+    const code = pending
+    if (!code || code.busy || Date.now() < code.next) return
+    code.busy = true
+    try {
+      const data = await json(oauth+'token',{grant_type:'device_token',code:code.device_code,
+        client_id:account.appKey,client_secret:account.secretKey}, {}, true)
+      expireCode()
+      if (pending !== code) return
+      if (data.access_token) {
+        await persist(credentials(account,data))
+        if (pending === code) pending = undefined
+      } else if (data.error === 'slow_down') code.delay = Math.min(120000,code.delay+5000)
+      else if (data.error !== 'authorization_pending') {
+        pending = undefined
+        authError = data.error === 'expired_token' ? pauseCode : '设备授权未成功，请重新获取授权码。'
+      }
+    } finally {
+      code.busy = false
+      code.next = Date.now()+code.delay
+    }
+  }
   const credentials = (login,data) => ({
     ...login, access_token:data.access_token, refresh_token:data.refresh_token || login.refresh_token,
     expires: data.expires_in > 0 ? Date.now()+Number(data.expires_in)*1000 : 0
@@ -70,12 +123,19 @@ export function createCommands(native, storage = globalThis.localStorage) {
   }
   async function persist(next) {
     const rev=generation
-    await native('credentials',{text:JSON.stringify(next)})
+    // A late token write must never restore a signed-out account.
+    const job = writes.then(async () => {
+      if (generation !== rev) throw '账号已切换'
+      await native('credentials',{text:JSON.stringify(next)})
+    })
+    writes = job.catch(()=>{})
+    await job
     if (generation===rev) account=next
   }
-  async function json(url, params, options = {}) {
+  async function json(url, params, options = {}, polling=false) {
     const text = await native('request', { url:url+'?'+form(params), ...options })
     const data = JSON.parse(text.replace(/"fs_id"\s*:\s*(\d+)/g,'"fs_id":"$1"'))
+    if (polling && data.error) return data
     if ((data.errno || data.error_code) && [data.errmsg,data.error_msg,data.error_description,data.error]
         .some(msg=>typeof msg==='string' && /uploadid/i.test(msg) && /expired|invalid|not found|过期|无效|不存在/i.test(msg)))
       throw '上传会话已过期'
@@ -93,10 +153,16 @@ export function createCommands(native, storage = globalThis.localStorage) {
     return result
   }
   async function list(dir, start=0) {
-    const data = await disk(api+'file',{method:'list',dir,start,limit:100})
+    const data = await disk(api+'file',{method:'list',dir,start,limit:100,order:'time',desc:1})
     const items = data.list.map(f => {
-      const item = {id:String(f.fs_id), name:f.server_filename, size:f.size, folder:!!f.isdir}
-      files.set(item.id, {...item,dir})
+      const item = {id:String(f.fs_id), name:f.server_filename, size:f.size, folder:!!f.isdir,
+        modified:Number(f.server_mtime || f.local_mtime || 0)*1000}
+      const original = archived.exec(item.name)?.[1]
+      if (original) item.archivedName=original
+      const previous=files.get(item.id)
+      if (previous && (previous.dir!==dir || previous.name!==item.name || previous.size!==item.size ||
+        previous.modified!==item.modified || previous.md5!==f.md5 || previous.folder!==item.folder)) invalidate(item.id)
+      if (!files.has(item.id)) files.set(item.id, {...item,dir,md5:f.md5})
       return item
     })
     return {items,more:items.length===100}
@@ -125,38 +191,40 @@ export function createCommands(native, storage = globalThis.localStorage) {
       case 'cloud_targets': return cloud.manage(a.request)
       case 'copy_lan_text': return native('copyText',{text:a.text})
       case 'bt_tasks': return downloads(a)
+      case 'transfer_list': return transfers(native,downloads)
       case 'update_info': return updates.info()
       case 'check_update': return updates.check(a.actions)
       case 'install_update': return updates.save(a.build)
       case 'update_progress': return native('updateProgress')
       case 'reset_update': return native('cancelUpdate')
-      case 'baidu_auth_status': return {status:account.access_token?'connected':pending?'pending':'idle',
-        user_code:pending?.user_code??null,saved_app_key:account.appKey??null,error:null}
+      case 'baidu_auth_status':
+        expireCode()
+        return {status:account.access_token?'connected':pending?'pending':'idle',
+        user_code:pending?.user_code??null,saved_app_key:account.appKey??null,error:authError}
       case 'baidu_start_device_auth': {
         const rev = ++generation
+        authError = null
         pending = undefined
-        files.clear(); scheduler.stop(); await cloud.pauseAll()
+        resetSession()
+        await cloud.pauseAll()
         if (rev!==generation) return
         account = {appKey:a.appKey,secretKey:a.secretKey || (a.appKey===account.appKey && account.secretKey)}
         if (!account.secretKey) throw '请输入 Secret Key'
         await persist(account)
         if (rev!==generation) return
         const code = await json(oauth+'device/code',{client_id:a.appKey,response_type:'device_code',scope:'basic,netdisk'})
-        if (rev===generation) pending = code
+        if (!code.device_code || !code.user_code) throw '无法获取设备授权码。'
+        const delay = Math.max(5, Number(code.interval) || 5)*1000
+        const now = Date.now()
+        if (rev===generation) pending = { ...code, delay, next:now+delay,
+          deadline:now+Math.max(1, Number(code.expires_in) || 600)*1000 }
         return
       }
       case 'baidu_open_device_page': return native('open',{url:'https://openapi.baidu.com/device'})
-      case 'baidu_poll_device_auth': {
-        if (!pending) return
-        const code = pending
-        const data = await json(oauth+'token',{grant_type:'device_token',code:code.device_code,
-          client_id:account.appKey,client_secret:account.secretKey})
-        if (pending===code && data.access_token) {await persist(credentials(account,data)); if (code===pending) pending=undefined}
-        return
-      }
+      case 'baidu_poll_device_auth': return pollDevice()
       case 'baidu_reset_auth':
-        generation++; pending=undefined; files.clear(); scheduler.stop(); await cloud.pauseAll()
-        await persist(a.forget?{}:{appKey:account.appKey,secretKey:account.secretKey})
+        generation++; pending=undefined; authError=null; resetSession()
+        await Promise.all([cloud.pauseAll(),persist(a.forget?{}:{appKey:account.appKey,secretKey:account.secretKey})])
         return
       case 'clear_system_log': return clearLog(storage)
       case 'read_system_log': return readLog(storage,a.offset)
@@ -166,39 +234,108 @@ export function createCommands(native, storage = globalThis.localStorage) {
       case 'drive_thumbnail': {
         const item=files.get(a.id)
         if(!item||item.folder||item.dir!==a.directory||!/^[0-9]+$/.test(item.id)) throw '请刷新目录'
+        const cached=thumbnails.get(a.id)
+        if (cached) {
+          thumbnails.delete(a.id)
+          thumbBytes-=cached.bytes.byteLength
+          if (cached.until>Date.now()) {
+            thumbnails.set(a.id,cached)
+            thumbBytes+=cached.bytes.byteLength
+            return cached.bytes.slice(0)
+          }
+        }
         const rev=generation
         const result=await disk(api+'multimedia',{method:'filemetas',fsids:'['+item.id+']',thumb:1})
         const encoded=await native('thumbnail',{url:thumbUrl(result.list[0],item)})
         if (rev!==generation || files.get(a.id)!==item || encoded.length>699052) throw '缩略图无效'
         const bytes=Uint8Array.from(atob(encoded),c=>c.charCodeAt(0))
         if(bytes.length>524288) throw '缩略图过大'
+        if (bytes.length && !thumbnails.has(a.id)) {
+          thumbnails.set(a.id,{bytes:bytes.buffer.slice(0),until:Date.now()+300000})
+          thumbBytes+=bytes.byteLength
+          while (thumbBytes>8*1024*1024 || thumbnails.size>96) {
+            const oldest=thumbnails.keys().next().value
+            thumbBytes-=thumbnails.get(oldest).bytes.byteLength
+            thumbnails.delete(oldest)
+          }
+        }
         return bytes.buffer
       }
       case 'drive_list': return list(a.directory,a.offset)
       case 'list_file_backups': {
         const {items,more}=await list(directory(a.folder),a.offset)
-        const entries=items.filter(f=>!f.folder).map(f=>({...f,config:/^autobackup-config-[\da-f-]{36}\.json$/i.test(f.name),
+        const entries=items.filter(f=>!f.folder && !f.archivedName).map(f=>({...f,config:/^autobackup-config-[\da-f-]{36}\.json$/i.test(f.name),
           name:f.name.replace(/^autobackup-file-[\da-f-]{36}-/i,'')}))
-        return {files:entries,names:entries.map(f=>f.name),has_more:more}
+        return {files:entries,names:entries.map(f=>f.name),has_more:more,
+          versions:items.filter(f=>!f.folder && f.name.startsWith('autobackup-file-')).map(f=>revisionKey(f.name,f.size))}
       }
+      case 'drive_archive':
+      case 'drive_restore':
       case 'drive_delete': {
         const item = files.get(a.id)
         if (!item || item.dir !== a.directory || item.name !== a.name || item.folder !== a.folder ||
             !item.dir.startsWith('/') || !item.name || /[\\/]/.test(item.name) ||
             [...item.dir.split('/'),item.name].some(part=>part==='.' || part==='..')) throw '文件信息已变化，请刷新目录'
         const path = (item.dir === '/' ? '' : item.dir) + '/' + item.name
-        const result = await disk(api+'file',{method:'filemanager',opera:'delete'},
-          {body:form({async:0,filelist:JSON.stringify([path])})})
-        if (result.errno !== 0 || result.info?.some(row=>row.errno !== 0)) throw '删除失败，请刷新目录'
-        files.delete(a.id)
+        if (!/^[1-9]\d*$/.test(item.id)) throw '文件信息已变化，请刷新目录'
+        const rev=generation
+        const renamed = command==='drive_restore' ? item.archivedName :
+          command==='drive_archive' && !item.archivedName ? 'HarBackup-trash-'+Date.now()+'-'+item.name : null
+        if (command!=='drive_delete' && (!renamed || ['.','..'].includes(renamed) ||
+            new TextEncoder().encode(renamed).length>255)) throw '无法安全重命名，请检查文件名长度。'
+        // Filemanager accepts paths, so verify the selected remote identity immediately before mutation.
+        const meta = await disk(api+'multimedia',{method:'filemetas',fsids:'['+item.id+']'})
+        const fresh = meta.list?.length===1 ? meta.list[0] : null
+        if (generation!==rev || files.get(item.id)!==item || !fresh || String(fresh.fs_id)!==item.id ||
+            fresh.path!==path || fresh.isdir!==Number(item.folder) ||
+            (!item.folder && fresh.size!=null && fresh.size!==item.size) ||
+            (item.md5 && fresh.md5 && item.md5!==fresh.md5) ||
+            (item.modified && fresh.server_mtime && item.modified!==fresh.server_mtime*1000)) {
+          invalidate(item.id)
+          throw '云端文件已变化，操作已取消，请刷新目录。'
+        }
+        const filelist = JSON.stringify(renamed ? [{path,newname:renamed}] : [path])
+        const result = await disk(api+'file',{method:'filemanager',opera:renamed?'rename':'delete'},
+          {body:form({async:0,ondup:'fail',filelist})})
+        if (result.errno!==0 || result.info?.some(row=>row.errno!==0)) throw '操作失败，请检查同名文件后刷新目录。'
+        invalidate(item.id)
         return
       }
-      case 'drive_preview': return {ticket:a.id,url:(await download(a)).url}
-      case 'drive_close': return
+      case 'drive_preview': {
+        const attempt=++openAttempt
+        const file=await download(a)
+        if (attempt!==openAttempt) throw '预览已取消'
+        if (!a.direct && /\.(mp4|m4v|mov|webm)$/i.test(file.name) && file.size>1048576) {
+          const ticket=await native('mediaOpen',file).catch(()=>null)
+          if (typeof ticket==='string' && ticket.startsWith('https://harbackup.invalid/')) {
+            if (attempt!==openAttempt) {
+              await native('mediaClose',{id:ticket}).catch(()=>{})
+              throw '预览已取消'
+            }
+            mediaTicket=ticket
+            return {ticket,url:ticket,segmented:true}
+          }
+        }
+        return {ticket:a.id,url:file.url}
+      }
+      case 'drive_close':
+        if (mediaTicket && mediaTicket===a.ticket) {
+          mediaTicket=undefined
+          await native('mediaClose',{id:a.ticket})
+        }
+        return
       case 'drive_download':
       case 'download_backup_file': {
-        const saved=await native('save',await download(a))
-        return command==='drive_download'?(saved?'已保存':'已取消'):saved
+        const file=await download(a)
+        const task=beginTransfer('网盘下载',file.name.replace(/^autobackup-file-[\da-f-]{36}-/i,''),file.size)
+        try {
+          const saved=await native('save',{...file,id:task.id})
+          task.finish(saved?'已完成':'已取消')
+          return command==='drive_download'?(saved?'已保存':'已取消'):saved
+        } catch (error) {
+          task.finish('失败')
+          throw error
+        }
       }
       case 'read_cloud_config': {
         const data=JSON.parse(await native('request',await download({...a,config:true})))
@@ -222,9 +359,23 @@ export function createCommands(native, storage = globalThis.localStorage) {
       case 'upload_backup_file': {
         if (!a.name || /[\\/]/.test(a.name)) throw '文件名无效'
         const rev=generation
-        const path=directory(a.folder)+'/autobackup-file-'+await native('uuid')+'-'+a.name
+        const dir=directory(a.folder)
+        await guard?.()
+        const prepared=await native('hash',{index:a.index})
         if (rev!==generation) throw '账号已切换'
-        return upload(path,{index:a.index},guard)
+        const basename=backupName(a.name,prepared.digest)
+        const key=revisionKey(basename,prepared.size)
+        if (a.versions?.has(key)) return null
+        const task=beginTransfer(a.index<0?'自动备份':'上传',a.name,prepared.size)
+        try {
+          const result=await upload(dir+'/'+basename,{index:a.index},guard,account.access_token,prepared,task.progress)
+          a.versions?.add(key)
+          task.finish('已完成')
+          return result
+        } catch (err) {
+          task.finish(err==='wifi'||err==='paused'?'已暂停':'失败')
+          throw err
+        }
       }
       case 'supports_mac_folder_backup': return false
       case 'supports_file_backup': return true
@@ -292,10 +443,10 @@ export function createCommands(native, storage = globalThis.localStorage) {
         if (rev!==generation) throw '账号已切换'
         if (!globalThis.confirm('恢复目录 '+data.folder+' 的设置并替换当前授权？书签按网址合并，自动备份将暂停，请重新选择文件夹和相册。')) return {done:false}
         generation++
-        files.clear()
-        scheduler.stop()
+        resetSession()
         await cloud.pauseAll()
         if (generation!==rev+1) throw '账号已切换'
+        authError=null
         await persist(data.login)
         if (generation!==rev+1) throw '账号已切换'
         data.apply()

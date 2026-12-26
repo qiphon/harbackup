@@ -20,7 +20,8 @@ window.AutoBackup={call(id,action,json){
   if(action==='credentials') result=JSON.stringify({access_token:'offline'})
   if(action==='updateVersion') result={version:'1.0.0',number:1}
   if(action==='updateQuery') result={status:404,body:''}
-  if(action==='downloads' || action==='lan') result=[]
+  if(action==='lan') result=[]
+  if(action==='downloads') result=[{id:'sample',name:'sample.zip',status:'downloading',received:42,total:100}]
   if(action==='request') result=JSON.stringify({list:[]})
   queueMicrotask(()=>window.completeNative(id,true,result))
 }}
@@ -41,6 +42,14 @@ try {
   assert.equal(tabs[0].textContent.trim(),'文件备份')
   assert.ok(native.includes('credentials'))
   has('[data-panel="targets"]')
+  const transferButton=doc.querySelector('[data-panel="transfers"] button')
+  transferButton.focus()
+  assert.equal(doc.activeElement,transferButton)
+  transferButton.click()
+  await tick()
+  has('[data-panel="transfers"] progress')
+  assert.equal(transferButton.getAttribute('aria-expanded'),'true')
+  transferButton.click()
   tabs[2].click()
   await tick()
   has('[data-panel="lan-settings"]')

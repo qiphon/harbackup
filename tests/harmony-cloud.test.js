@@ -24,16 +24,109 @@ function setup() {
     if (action === 'uuid') return 'id-' + (++sequence)
     if (action === 'request') return JSON.stringify(grant)
     if (action !== 'cloudRequest') throw Error('unexpected action')
-    if (args.operation === 'stat') return file
+    if (args.operation === 'stat') return args.index === -1 ? file
+      : { ...file, version: (-args.index).toString(16).padStart(64, '0') }
     sent.push(args)
     return replies.shift() ?? { status: 201 }
   })
   const upload = vi.fn()
   const restart = () => createCloudTargets(native, storage, () => ({ appKey: 'app', secretKey: 'client-key' }), upload)
-  return { map, restart, file, replies, sent, native, upload, ...restart() }
+  return { map, storage, restart, file, replies, sent, native, upload, ...restart() }
 }
 
 afterEach(() => vi.useRealTimers())
+
+it('signs out the primary account without needing a readable secondary vault', async () => {
+  const { createCommands } = await import('../harmony/commands.mjs')
+  const { manage, native, storage, restart, sent } = setup()
+  await manage(add)
+  await manage({ ...add, label: 'second' })
+  const encrypted = storage.getItem('backup.targets.v1')
+  let primary = JSON.stringify(token)
+  const invoke = createCommands(async (action, args) => {
+    if (action === 'credentials') return args.text ? (primary = args.text) : primary
+    if (action === 'forgetFolder' || action === 'forgetMedia') return true
+    if (action === 'cloudKey') return '{}'
+    return native(action, args)
+  }, storage)
+  expect((await invoke('baidu_auth_status')).status).toBe('connected')
+  await invoke('baidu_reset_auth', { forget: true })
+  expect((await invoke('baidu_auth_status')).status).toBe('idle')
+  expect(JSON.parse(primary)).toEqual({})
+  expect(storage.getItem('backup.targets.v1')).toBe(encrypted)
+  const restored = restart()
+  expect(await restored.sync(source, guard)).toEqual({ uploaded: 0, skipped: 0, failed: 0 })
+  expect(sent).toEqual([])
+  expect((await restored.manage({ action: 'list' })).items.map(t => t.enabled)).toEqual([false, false])
+  await restored.manage({ action: 'toggle', id: 'id-2', enabled: true })
+  expect((await restart().sync(source, guard)).uploaded).toBe(1)
+  expect(sent[0].url).toContain('autobackup-id-2-')
+})
+
+it('keeps an unreadable vault suspended across restart and later recovery', async () => {
+  const { manage, storage, restart, sent } = setup()
+  await manage(add)
+  const encrypted = storage.getItem('backup.targets.v1')
+  storage.setItem('backup.targets.v1', 'corrupt')
+  const damaged = restart()
+  await expect(damaged.manage({ action: 'list' })).rejects.toBeTruthy()
+  await damaged.pauseAll()
+  expect((await restart().sync(source, guard)).failed).toBe(0)
+  storage.setItem('backup.targets.v1', encrypted)
+  expect((await restart().sync(source, guard)).uploaded).toBe(0)
+  expect(sent).toHaveLength(0)
+})
+
+it('can persist a pause even when the WebView quota has no spare bytes', async () => {
+  const { manage, pauseAll, storage, restart, sent } = setup()
+  await manage(add)
+  const write = storage.setItem
+  storage.setItem = (key, text) => {
+    if (text.length > (storage.getItem(key)?.length ?? 0)) throw Error('quota')
+    write(key, text)
+  }
+  await pauseAll()
+  expect((await restart().sync(source, guard)).uploaded).toBe(0)
+  expect(sent).toHaveLength(0)
+})
+
+const album = Array.from({ length: 100 }, (_, i) => ({ index: -1 - i, name: i + '.jpg' }))
+
+it('stops after one rejected token refresh and retries on the next scan', async () => {
+  const { manage, sync, replies, sent } = setup()
+  replies.push(json(grant), json({ ...token, expires_in: 20 }), json({ error: 'invalid_grant' }))
+  const provider = 'onedrive', user = 'client'
+  const { code } = await manage({ action: 'start', provider, user })
+  await manage({ action: 'finish', provider, user, code, label: 'disk', directory: '/' })
+  expect(await sync(album, guard)).toEqual({ uploaded: 0, skipped: 0, failed: 1 })
+  expect(sent).toHaveLength(3)
+  expect((await manage({ action: 'list' })).items[0].status).toContain('重新授权')
+  replies.push(json(token), { status: 201 })
+  expect((await sync(source, guard)).uploaded).toBe(1)
+  expect(sent).toHaveLength(5)
+})
+
+it('isolates an unavailable target and still completes the other destination', async () => {
+  const { manage, sync, replies, sent } = setup()
+  await manage(add)
+  await manage({ ...add, label: 'other' })
+  replies.push({ status: 503 }, { status: 201 })
+  expect(await sync(album, guard)).toEqual({ uploaded: 100, skipped: 0, failed: 1 })
+  expect(sent).toHaveLength(101)
+  expect(sent.filter(r => r.url.includes('autobackup-id-1-'))).toHaveLength(1)
+  const { items } = await manage({ action: 'list' })
+  expect(items[0].status).toContain('下次扫描重试')
+  expect(items[1].status).toBe('已同步')
+})
+
+it('bounds repeated unclassified failures without stopping on one bad file', async () => {
+  const { manage, sync, replies, sent } = setup()
+  await manage(add)
+  replies.push({ status: 400 }, { status: 400 }, { status: 400 })
+  expect(await sync(album, guard)).toEqual({ uploaded: 0, skipped: 0, failed: 3 })
+  expect(sent).toHaveLength(3)
+  expect((await manage({ action: 'list' })).items[0].status).toContain('连续上传失败')
+})
 
 it('persists encrypted accounts, keeps the asset key separate, and isolates toggles and removal', async () => {
   const { manage, restart, map, sent, native } = setup()

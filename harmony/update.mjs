@@ -78,6 +78,8 @@ export function createUpdates(native) {
       const saved = await native('saveUpdate', { name, url, size, checksum: digest })
       return saved ? '已通过 SHA-256 校验并保存，未执行安装。' : '已取消保存。'
     } catch {
+      const status = await native('updateProgress').catch(() => null)
+      if (status?.phase === 'failed' && status.message) throw status.message
       throw '下载、校验或保存失败，请检查网络与存储空间后重试。'
     } finally { busy = false }
   }

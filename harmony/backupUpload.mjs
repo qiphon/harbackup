@@ -14,7 +14,7 @@ async function checkpointKey(token, path, size, hashes) {
 
 export function createUploader(native, json, getAccount, revision) {
   const pending = new Set()
-  return async function upload(path, source, guard, token = getAccount().access_token) {
+  return async function upload(path, source, guard, token = getAccount().access_token, prepared, progress) {
     const rev = revision()
     if (!token) throw '请先登录'
     function current() {
@@ -29,7 +29,7 @@ export function createUploader(native, json, getAccount, revision) {
     }
     await guard?.()
     current()
-    const {size,hashes} = await native('hash',source)
+    const {size,hashes} = prepared ?? await native('hash',source)
     const parts = path.match(prefix)
     const logical = parts ? parts[1] + parts[3] : path
     const id = source.text === undefined ? await checkpointKey(token,logical,size,hashes) : ''
@@ -45,6 +45,7 @@ export function createUploader(native, json, getAccount, revision) {
               (!parts || /^[\da-f-]{36}$/i.test(record.uuid))) prior = record
         } catch { /* Missing or corrupt checkpoint, request a new session. */ }
       }
+      if (prepared && parts && prior?.uuid !== parts[2]) prior = undefined
       if (prior && parts) path = parts[1] + prior.uuid + parts[3]
       const fields = {path,size,isdir:0,rtype:0,block_list:JSON.stringify(hashes)}
       const prepare = (extra={}) => send(fileApi,{method:'precreate'},form({...fields,autoinit:1,...extra}))
@@ -71,6 +72,9 @@ export function createUploader(native, json, getAccount, revision) {
           needed.some(i => !Number.isInteger(i) || i < 0 || i >= hashes.length)) throw '预上传失败'
       await save(JSON.stringify({uploadid,uuid:prior?.uuid ?? parts?.[2]}))
 
+      const length = i => Math.min(4194304,size-i*4194304)
+      let sent = size-needed.reduce((sum,i)=>sum+length(i),0)
+      progress?.(sent)
       // Re-query precreate on every retry. The server decides what is missing.
       // Drain all in-flight requests before reporting failure or reusing the ID.
       for (let start=0; start<needed.length; start+=4) {
@@ -79,6 +83,8 @@ export function createUploader(native, json, getAccount, revision) {
             {method:'upload',type:'tmpfile',path,uploadid,partseq:part},{...source,part,checksum:hashes[part]})
           if (typeof result.md5 !== 'string' || result.md5.toLowerCase() !== hashes[part].toLowerCase())
             throw '分片校验失败'
+          sent += length(part)
+          progress?.(sent)
         }))
         const failed = results.find(r => r.status === 'rejected')
         if (failed) throw failed.reason

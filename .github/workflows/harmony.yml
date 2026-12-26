@@ -27,6 +27,7 @@ jobs:
       - run: npm test
       - run: HARMONY_BUILD=1 npm run build -- --base ./ && node harmony/bundle.mjs
       - run: node --experimental-vm-modules harmony/smoke.mjs
+      - run: node harmony/layout-smoke.mjs
       - uses: ErBWs/setup-ohos@4dbb63025116eb6165ceac58a4bf47cbdc5ac721
         with:
           version: '6.1.1.280'

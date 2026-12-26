@@ -109,20 +109,19 @@ export function createScheduler(native, storage, invoke, sync) {
             if (extra.uploaded) schedule.lastUpload = Date.now()
           }
         }
-        const known = new Set()
+        const versions = new Set()
         for (let offset = 0; items.length; offset += 100) {
           await guard()
           const page = await invoke('list_file_backups',{folder,offset})
-          for (const name of page.names) known.add(name)
+          for (const key of page.versions || []) versions.add(key)
           if (!page.has_more) break
         }
         for (const {name,index} of items) {
           await guard()
-          if (known.has(name)) { skipped++; continue }
           try {
-            await invoke('upload_backup_file',{folder,index,name},guard)
+            const result = await invoke('upload_backup_file',{folder,index,name,versions},guard)
             if (current !== version) break
-            known.add(name)
+            if (result === null) { skipped++; continue }
             uploaded++
             schedule.lastUpload = Date.now()
           } catch (error) {
