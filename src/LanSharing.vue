@@ -191,8 +191,10 @@ function checkTarget(target: Device) {
 
 function scan() {
   void run(async () => {
-    const code = await invoke<string>("lan_scan_pair");
-    if (!code) return;
+    const code = await invoke<string | true>("lan_scan_pair");
+    // ArkWeb can open a browser-room QR directly. Only a pairing URI should
+    // prefill the form, and neither kind of scan authorizes a connection.
+    if (!code || code === true) return;
     cancelPairing();
     qrVisible.value = false;
     const scanned = parsePairCode(code);

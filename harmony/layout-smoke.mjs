@@ -9,6 +9,7 @@ import { strict as assert } from 'node:assert'
 const page=readFileSync('harmony/entry/src/main/resources/rawfile/index.html','utf8')
 function offline() {
   localStorage.setItem('autobackup.panel.transfers','open')
+  localStorage.setItem('autobackup.panel.permissions','open')
   window.AutoBackup={call(id,action){
     let value=true
     if (action==='credentials') value=JSON.stringify({access_token:'fixture'})
@@ -19,15 +20,23 @@ function offline() {
     if (action==='updateQuery') value={status:404,body:''}
     queueMicrotask(()=>window.completeNative(id,true,value))
   }}
-  window.addEventListener('load',()=>setTimeout(()=>{
+  window.addEventListener('load',()=>setTimeout(async()=>{
     const panel=document.querySelector('[data-panel="transfers"]')
     const button=panel.querySelector('button')
     button.focus()
     const job=panel.querySelector('li')
     const dark=getComputedStyle(document.documentElement).colorScheme==='dark'
-    if (innerWidth===320 && button===document.activeElement && job?.querySelector('progress') &&
-        job.scrollWidth<=job.clientWidth+1 && panel.scrollWidth<=panel.clientWidth+1 && panel.clientWidth<=320)
-      parent.postMessage(dark?'dark':'light','*')
+    const permissions=document.querySelector('[data-panel="permissions"]')
+    const fits=el=>el.clientWidth>0 && el.clientWidth<=320 && el.scrollWidth<=el.clientWidth+1
+    if (innerWidth!==320 || button!==document.activeElement || !job?.querySelector('progress') ||
+        ![job,panel,permissions].every(fits)) return
+    for(const [label,value] of [['管理相册','media'],['管理文件夹','tree']]) {
+      const control=[...permissions.querySelectorAll('button')].find(el=>el.textContent===label)
+      control.click()
+      await new Promise(resolve=>setTimeout(resolve,20))
+      if (document.activeElement!==document.querySelector('[data-panel="automatic"] input[value="'+value+'"]')) return
+    }
+    parent.postMessage(dark?'dark':'light','*')
   },700))
 }
 const dir=mkdtempSync(join(tmpdir(),'harbackup-ui-'))
@@ -43,6 +52,6 @@ try {
     const html=execFileSync(process.env.CHROME || 'google-chrome',[...flags,pathToFileURL(entry).href],
       {encoding:'utf8',timeout:30000,stdio:['ignore','pipe','pipe']})
     assert.ok(html.includes('<title>'+mode+'</title>'),'320px layout, focus or theme check failed in '+mode)
-    console.log('Verified 320px transfer center and focus in '+mode+' mode')
+    console.log('Verified 320px transfer center, permissions and focus in '+mode+' mode')
   }
 } finally {rmSync(dir,{recursive:true,force:true})}

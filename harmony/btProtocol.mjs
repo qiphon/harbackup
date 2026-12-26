@@ -21,7 +21,7 @@ function check(valid) { if (!valid) throw '种子文件或节点数据无效' }
 // Keep the original info slice. Re-encoding changes the info hash.
 export function parse(bytes,partial=false) {
   let pos=0, nodes=0, info
-  function value(depth) {
+  function value(depth, binaryKeys=false) {
     check(depth<=32 && ++nodes<=100000 && pos<bytes.length)
     const type=bytes[pos]
     if (type===100 || type===108) {
@@ -32,9 +32,11 @@ export function parse(bytes,partial=false) {
         else {
           const key=value(depth+1)
           check(key instanceof Uint8Array && key.length<=4096)
-          const field=decode(key), start=pos
+          // Hybrid torrents index their optional v2 piece layers by binary roots.
+          // Preserve these keys without treating arbitrary bytes as UTF-8 text.
+          const field=binaryKeys ? bytesToHex(key) : decode(key), start=pos
           check(!Object.hasOwn(obj,field))
-          obj[field]=value(depth+1)
+          obj[field]=value(depth+1,!depth && field==='piece layers')
           if (!depth && field==='info') info=bytes.subarray(start,pos)
         }
       }
@@ -58,7 +60,8 @@ export function parse(bytes,partial=false) {
   return {data,info,used:pos}
 }
 export function part(s) {
-  check(typeof s==='string' && s.length>0 && s.length<=200 && !/[\\/:*?"<>|\x00-\x1f]/.test(s) && !/[. ]$/.test(s))
+  check(typeof s==='string' && s.length>0 && encode(s).length<=240 &&
+    !/[\\/:*?"<>|\x00-\x1f\x7f-\x9f]/.test(s) && !/[. ]$/.test(s))
   return s
 }
 export function metadata(info) {
@@ -66,15 +69,21 @@ export function metadata(info) {
   const name=part(decode(i['name.utf-8']||i.name)), size=i['piece length']
   check(Number.isInteger(size) && size>0 && size<=16*1024*1024)
   let total=0
-  const files=(i.files||[{length:i.length,path:[i.name]}]).map(f=>{
-    const path=f['path.utf-8']||f.path
+  const entries=i.files??[i]
+  check(Array.isArray(entries) && entries.length<=10000)
+  const files=[]
+  for (const f of entries) {
+    const attr=f.attr ? decode(f.attr) : ''
+    check(!attr.includes('l') && !Object.hasOwn(f,'symlink path'))
+    const path=i.files ? (f['path.utf-8']||f.path) : [i['name.utf-8']||i.name]
     check(Array.isArray(path) && path.length>0 && path.length<=32 && Number.isSafeInteger(f.length) && f.length>=0)
     const label=path.map(x=>part(decode(x))).join('_')
     const offset=total
     total+=f.length
-    return {name:label,offset,size:f.length}
-  })
-  check(total>0 && total<=2**43 && files.length<=10000 && i.pieces instanceof Uint8Array &&
+    // Padding contributes to the v1 piece offsets but must not become a user file.
+    if (!attr.includes('p')) files.push({name:label,offset,size:f.length})
+  }
+  check(total>0 && total<=2**43 && files.length>0 && i.pieces instanceof Uint8Array &&
     i.pieces.length===20*Math.ceil(total/size))
   return {name,files,total,size,pieces:i.pieces}
 }

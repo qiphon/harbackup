@@ -106,3 +106,37 @@ it('checks the account and network policy between requests',async()=>{
   await expect(fresh()(path(1),{index:0},guard)).rejects.toBe('wifi')
   expect(request).toHaveBeenCalledTimes(1)
 })
+
+it('reconciles a lost create response against all pages before sending to another Baidu target again',async()=>{
+  const {fresh,request,checkpoints,native}=setup()
+  const path='/apps/Backup/autobackup-secondary-catalog-item.jpg'
+  const file={index:-1}, contentMd5='a'.repeat(32)
+  const original=native.getMockImplementation()
+  native.mockImplementation((name,args)=>name==='hash' ? {size:4,hashes:[contentMd5],contentMd5}:original(name,args))
+  request.mockResolvedValueOnce({uploadid:'session',block_list:[]}).mockRejectedValueOnce('offline')
+  await expect(fresh()(path,file,undefined,'secondary')).rejects.toBe('offline')
+  expect(JSON.parse([...checkpoints.values()][0])).toEqual({uploadid:'session',finalizing:true})
+  const remote={path,size:4,fs_id:'9044228833677889912',md5:contentMd5.toUpperCase(),isdir:0}
+  for (const bad of [{md5:undefined},{md5:'b'.repeat(32)},{size:7},{isdir:1},{fs_id:'0'}]) {
+    request.mockResolvedValueOnce({list:[{...remote,...bad}]})
+    await expect(fresh()(path,file,undefined,'secondary')).rejects.toContain('无法核验')
+    expect(checkpoints.size).toBe(1)
+  }
+  request.mockResolvedValueOnce({list:Array.from({length:100},()=>({...remote,path:'/apps/Backup/other'}))})
+    .mockResolvedValueOnce({list:[remote]})
+  expect(await fresh()(path,file,undefined,'secondary')).toBe(path)
+  expect(request.mock.calls.at(-1)[1]).toMatchObject({method:'list',dir:'/apps/Backup',start:100,access_token:'secondary'})
+  expect(request.mock.calls.slice(2).every(([,args])=>args.method==='list')).toBe(true)
+  expect(checkpoints.size).toBe(0)
+})
+
+it('resumes a pending merge only after checking that the file does not already exist',async()=>{
+  const {fresh,path,request,checkpoints}=setup()
+  request.mockResolvedValueOnce({uploadid:'session',block_list:[]}).mockRejectedValueOnce('offline')
+  await expect(fresh()(path(1),{index:1})).rejects.toBe('offline')
+  request.mockResolvedValueOnce({list:[]}).mockResolvedValueOnce({uploadid:'session',block_list:[]})
+    .mockResolvedValueOnce({fs_id:'18',path:path(1),size:17})
+  expect(await fresh()(path(2),{index:2})).toBe(path(1))
+  expect(request.mock.calls.slice(2).map(([,args])=>args.method)).toEqual(['list','precreate','create'])
+  expect(checkpoints.size).toBe(0)
+})

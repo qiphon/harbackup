@@ -33,7 +33,7 @@ function socket(){
 // Run the actual ArkTS worker, main-thread bridge and JS protocol together.
 // Replace only Harmony system APIs. No network, device or real files needed.
 const cleanup=[]
-function setup(){
+function setup({mdns,udp=true,listen}={}){
   const events=[],workers=[],servers=[],files=new Map(),store=new Map()
   const fs={
     OpenMode:{CREATE:1,WRITE_ONLY:2,TRUNC:4},
@@ -59,19 +59,23 @@ function setup(){
       }}},
     '@kit.CoreFileKit':{fileIo:fs},
     '@kit.NetworkKit':{
+      mdns,
       connection:{getAllNets:async()=>[local,'10.0.0.2'],getConnectionProperties:async address=>({
         interfaceName:'wlan0',linkAddresses:[{address:{address},prefixLength:24}]})},
       socket:{
         constructTCPSocketServerInstance(){
           const listener=socket()
           delete listener.close // API 12–19
-          listener.listen=async({address})=>{listener.address=address}
+          listener.listen=async({address,port})=>{
+            listener.address=address
+            listener.port=listen?await listen(port):45873
+          }
           listener.setExtraOptions=async()=>{}
-          listener.getLocalAddress=async()=>({port:45873})
+          listener.getLocalAddress=async()=>({port:listener.port})
           servers.push(listener)
           return listener
         },
-        constructUDPSocketInstance:()=>({...socket(),bind:async()=>{},setExtraOptions:async()=>{}})
+        constructUDPSocketInstance:()=>({...socket(),bind:async()=>{if(!udp) throw Error('unavailable')},setExtraOptions:async()=>{}})
       }
     },
     '@ohos.worker':{ default:{ThreadWorker:class {
@@ -107,6 +111,80 @@ afterEach(async()=>{
 const header=(path,size,extra='')=>'PUT /'+path+' HTTP/1.1\r\nHost: '+local+':45873\r\n'+extra+'Content-Length: '+size+'\r\n\r\n'
 const room=(code,size)=>header('room/upload/video.mp4',size,'X-Room-Code: '+code+'\r\n')
 const response=peer=>Buffer.from(peer.send.mock.calls[0][0].data).toString()
+
+function bonjour(){
+  const scanner={...socket(),startSearchingMDNS:vi.fn(),stopSearchingMDNS:vi.fn(),off:vi.fn()}
+  const mdns={
+    createDiscoveryService:vi.fn(()=>scanner),
+    addLocalService:vi.fn(async(_,service)=>service),
+    removeLocalService:vi.fn(async()=>{}),
+    resolveLocalService:vi.fn(async(_,service)=>({...service,port:45873,
+      host:{address:sender},serviceAttribute:[{key:'name',value:[...Buffer.from('客厅电脑')]}]}))
+  }
+  return {scanner,mdns}
+}
+
+it('advertises and discovers AutoBackup Bonjour peers without UDP and retries an occupied sharing port',async()=>{
+  const {scanner,mdns}=bonjour()
+  const listen=vi.fn(async port=>{
+    if(port===45873) throw {code:2303198}
+    return 53210
+  })
+  const {start,invoke}=setup({mdns,udp:false,listen})
+  await start()
+  expect(listen.mock.calls).toEqual([[45873],[0]])
+  expect(scanner.startSearchingMDNS).toHaveBeenCalledOnce()
+  const [context,service]=mdns.addLocalService.mock.calls[0]
+  expect(service).toEqual({
+    host:{address:local},port:53210,serviceType:'_autobackup._tcp',
+    serviceName:expect.stringMatching(/^autobackup-[0-9a-f]{32}$/),serviceAttribute:[{key:'name',value:[65]}]
+  })
+  scanner.emit('serviceFound',service)
+  expect(mdns.resolveLocalService).not.toHaveBeenCalled()
+  scanner.emit('serviceFound',{serviceName:'remote'})
+  await vi.waitFor(async()=>expect(await invoke('lan_sharing_status')).toMatchObject({
+    address:local+':53210',error:null,devices:[{ip:sender,name:'客厅电脑',port:45873}],connections:[]
+  }))
+  scanner.emit('serviceLost',{serviceName:'remote'})
+  expect((await invoke('lan_sharing_status')).devices).toEqual([])
+  await invoke('lan_sharing_stop')
+  expect(scanner.stopSearchingMDNS).toHaveBeenCalledOnce()
+  expect(mdns.removeLocalService).toHaveBeenCalledWith(context,service)
+})
+
+it('deduplicates Bonjour and UDP discoveries and ignores lost, invalid and stale DNS-SD replies',async()=>{
+  const {scanner,mdns}=bonjour()
+  const {start,invoke}=setup({mdns})
+  await start()
+  const packet={protocol:'autobackup-lan-v1',name:'客厅电脑',port:45873}
+  globalThis.harmonyLanEvent({kind:'udp',ip:sender,data:Buffer.from(JSON.stringify(packet)).toString('base64')})
+  const address={host:{address:sender},port:45678,serviceAttribute:[{key:'name',value:[66]}]}
+  mdns.resolveLocalService.mockResolvedValueOnce(address)
+    .mockResolvedValueOnce({...address,host:{address:'8.8.8.8'}})
+    .mockResolvedValueOnce({...address,port:65536})
+  scanner.emit('serviceFound',{serviceName:'gone'})
+  scanner.emit('serviceLost',{serviceName:'gone'})
+  for(const serviceName of ['external','badport','duplicate']) scanner.emit('serviceFound',{serviceName})
+  await new Promise(resolve=>setTimeout(resolve,0))
+  expect((await invoke('lan_sharing_status')).devices).toEqual([{name:packet.name,ip:sender,port:45873}])
+  await invoke('lan_sharing_stop')
+  scanner.emit('serviceFound',{serviceName:'expired'})
+  expect(mdns.resolveLocalService).toHaveBeenCalledTimes(4)
+})
+
+it('keeps temporary listeners private and leaves manual pairing available when discovery is unavailable',async()=>{
+  const {mdns}=bonjour()
+  const listen=vi.fn(async()=>53210)
+  const {invoke,start}=setup({mdns,listen,udp:false})
+  expect(await invoke('lan_start')).toContain(local+':53210/')
+  expect(listen).toHaveBeenCalledWith(0)
+  expect(mdns.addLocalService).not.toHaveBeenCalled()
+  expect(mdns.createDiscoveryService).not.toHaveBeenCalled()
+  await invoke('lan_stop')
+  mdns.createDiscoveryService.mockImplementationOnce(()=>{throw Error('unsupported')})
+  await start()
+  expect(await invoke('lan_sharing_status')).toMatchObject({enabled:true,error:expect.stringContaining('扫码')})
+})
 
 it('streams a 16 MiB burst with partial writes through a single FD and sends only the header across ArkWeb',async()=>{
   const {start,open,invoke,events,files,fs}=setup()

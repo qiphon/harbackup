@@ -18,7 +18,7 @@ beforeEach(async () => {
   view = mount(HarmonyInput, { props: { peers, activeLink: 'mac' }, attachTo: document.body })
   await view.get('.panel-heading').trigger('click')
 })
-afterEach(() => { view.unmount() })
+afterEach(() => { view.unmount(); vi.useRealTimers() })
 
 it('sends nothing until explicit authorization and forwards keyboard input only in the focused field', async () => {
   expect(invoke).not.toHaveBeenCalled()
@@ -46,6 +46,39 @@ it('keeps click and scroll packets ordered and stops on peer change', async () =
   await view.setProps({ activeLink: 'pc' })
   expect(invoke).toHaveBeenLastCalledWith('mouse_cancel', { link: 'mac' })
   expect(view.find('.pad').exists()).toBe(false)
+})
+
+it('forwards middle clicks, two-axis scrolling and trackpad pinches while preserving pointer-only consent', async () => {
+  await click('触控板')
+  await click('中键')
+  await click('右滚')
+  expect(calls().slice(1).map(a=>[a.packet.buttons,a.packet.horizontal])).toEqual([[4,0],[0,0],[0,3]])
+  const pad=view.get('.pad')
+  const wheel=options=>{
+    const event=new WheelEvent('wheel',{bubbles:true,cancelable:true,...options})
+    pad.element.dispatchEvent(event)
+    expect(event.defaultPrevented).toBe(true)
+  }
+  wheel({deltaY:20,deltaX:-20})
+  expect(calls()).toHaveLength(4)
+  wheel({deltaY:20,deltaX:-20})
+  await flushPromises()
+  expect(calls().at(-1).packet).toMatchObject({horizontal:-1,wheel:1})
+  vi.useFakeTimers()
+  wheel({ctrlKey:true,deltaY:-15})
+  wheel({ctrlKey:true,deltaY:-10})
+  await vi.advanceTimersByTimeAsync(125)
+  expect(calls().slice(-3).map(a=>a.packet.gesture)).toEqual([
+    {kind:'zoom',phase:'begin',delta:0},
+    {kind:'zoom',phase:'change',delta:0.25},
+    {kind:'zoom',phase:'end',delta:0}
+  ])
+  expect(calls().every(a=>!a.keyboard)).toBe(true)
+  wheel({ctrlKey:true,deltaY:15})
+  window.dispatchEvent(new Event('blur'))
+  const count=calls().length
+  await vi.advanceTimersByTimeAsync(200)
+  expect(calls()).toHaveLength(count)
 })
 
 it('cancels a pending probe when leaving the tab and ignores a late success', async () => {

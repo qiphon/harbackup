@@ -124,12 +124,24 @@ export function createLan(native,storage,devices,name){
     if(s.nearby.size<128||s.nearby.has(key)) s.nearby.set(key,{
       device:{...endpoint(ip,data.port),name:data.name},time:Date.now()})
   }
-  async function resume(s,row){
+  async function nearby(s) {
+    const found=new Map()
+    if(s.bonjour) {
+      const services=await call('nearby').catch(()=>[])
+      for(const {name,ip,port} of services) {
+        if(ip===s.ip||!validName(name)) continue
+        try { found.set(ip+':'+port,{...endpoint(ip,port),name}) } catch {}
+      }
+    }
+    for(const [key,{device}] of s.nearby) if(!found.has(key)) found.set(key,device)
+    return [...found.values()]
+  }
+  async function resume(s,row,discovered){
     if(!row.dial||s.paused.has(row.id)||s.dialing.has(row.id)) return
     if(peers(s).some(p=>p.missed<2&&(p.trustId===row.id||p.ip===row.ip&&p.port===row.port))) return
     s.dialing.add(row.id)
     try{
-      const hints=[...s.nearby.values()].map(e=>e.device).filter(d=>d.name===row.name&&
+      const hints=discovered.filter(d=>d.name===row.name&&
         (d.ip!==row.ip||d.port!==row.port)).slice(0,3)
       for(const device of [row,...hints]){
         if(!s.alive||s.paused.has(row.id)) return
@@ -139,19 +151,21 @@ export function createLan(native,storage,devices,name){
   }
   // A slow batch keeps its place across ticks. Refill each of the four
   // slots as it finishes, skipping any peer revoked while waiting.
-  function reconnect(s){
+  async function reconnect(s){
     if(s.reconnecting) return
     const queue=trusts(storage).filter(row=>row.dial)
     if(!queue.length) return
     s.reconnecting=true
-    const run=async()=>{
-      while(s.alive && queue.length){
-        const row=queue.shift()
-        if(trusts(storage).some(t=>t.dial&&t.id===row.id)) await resume(s,row)
+    try {
+      const discovered=await nearby(s)
+      const run=async()=>{
+        while(s.alive && queue.length){
+          const row=queue.shift()
+          if(trusts(storage).some(t=>t.dial&&t.id===row.id)) await resume(s,row,discovered)
+        }
       }
-    }
-    void Promise.all(Array.from({length:Math.min(4,queue.length)},run))
-      .finally(()=>{s.reconnecting=false})
+      await Promise.all(Array.from({length:Math.min(4,queue.length)},run))
+    } finally {s.reconnecting=false}
   }
   async function heartbeat(s,p){
     if(p.checking) return
@@ -185,7 +199,7 @@ export function createLan(native,storage,devices,name){
     announce(s,s.broadcast,s.packet)
     for(const peer of peers(s)) void heartbeat(s,peer)
     if(s.tick++%3===0){
-      reconnect(s)
+      void reconnect(s).catch(()=>{})
       if(s.tick>1) void rebind(s).catch(()=>{})
       for(const ip of new Set(devices().map(d=>d.ip))) if(ip!==s.ip) announce(s,ip,probe)
     }
@@ -205,10 +219,10 @@ export function createLan(native,storage,devices,name){
       const ip=adapter.ip
       endpoint(ip,45873)
       const code=token().slice(0,12)
-      const {port,discovery,direct}=await call('start',{ip,data:enabled?code:''})
+      const {port,discovery,bonjour,direct}=await call('start',{ip,data:enabled?code:'',name:enabled?username:''})
       if(attempt!==serial || (resuming&&preference()!==resuming)) throw '启动已取消'
       endpoint(ip,port)
-      const s={alive:true,enabled,ip,network:networkKey(adapter),address:ip+':'+port,name:username,discovery,
+      const s={alive:true,enabled,ip,network:networkKey(adapter),address:ip+':'+port,name:username,discovery,bonjour,
         code,direct,pin:token().slice(0,12),nearby:new Map(),peers:new Map(),clipboard:null,
         paused,dialing:new Set(),tick:0,nextReply:0,broadcast:broadcast(ip,adapter.prefix),
         packet:encode(JSON.stringify({protocol,name:username,port}))}
@@ -250,10 +264,13 @@ export function createLan(native,storage,devices,name){
     const base={known:devices(),auto_paired:trusts(storage).map(({name,ip,port})=>({name,ip,port})),
       interfaces,enabled:!!s,name:name(),devices:[],connections:[],error:null,clipboard:null}
     if(!s) return base
+    const discovered=await nearby(s)
+    if(!s.alive) return snapshot()
     return {...base,name:s.name,pin:s.pin,address:s.address,scanner:true,clipboard:s.clipboard,
+      error:s.discovery||s.bonjour?null:'附近设备发现不可用，请扫码或输入地址连接。',
       invitation:s.invitation,browser_code:s.code,browser_entries:s.room.entries.slice(),browser_cast:s.room.source(),
       resume_available:!!s.network&&base.auto_paired.length>0,resume:!!s.network&&preference()===s.network,
-      network_changed:!interfaces.some(i=>i.ip===s.ip&&networkKey(i)===s.network),devices:[...s.nearby.values()].map(r=>r.device),
+      network_changed:!interfaces.some(i=>i.ip===s.ip&&networkKey(i)===s.network),devices:discovered,
       connections:peers(s).map(({name,link})=>({name,link})),
       reconnecting:peers(s).filter(p=>p.missed>=2).map(p=>p.link)}
   }

@@ -8,7 +8,7 @@ import { isPhoto } from "./photo";
 import CloudTargets from "./CloudTargets.vue";
 import { invoke } from "./diagnostics";
 import MacFolderBackup from "./MacFolderBackup.vue";
-import { computed, onUnmounted, ref, watch } from "vue";
+import { computed, nextTick, onUnmounted, ref, watch } from "vue";
 
 import { readScopes, saveScopes, type Scope } from "./profileSettings";
 const emit = defineEmits<{ working: [busy:boolean] }>();
@@ -17,14 +17,24 @@ type Selection = { items?: Source[]; cancelled?: boolean };
 type Backup = { id: string; name: string; size: number; modified?: number };
 const gallery = ref<{directory:string; files:Backup[]; id:string}>();
 const galleryView = ref<InstanceType<typeof Drive>>();
-defineExpose({ back: () => galleryView.value?.back() ?? false });
 type BackupPage = { files: Backup[]; names?: string[]; versions?: string[]; has_more: boolean };
 
 const props = defineProps<{ folder: string; macFolders?: boolean }>();
 const macBusy = ref(false);
 const android = ref(false);
-type Schedule = { mediaCount?: number; allowMobile?: boolean; mode: string; message: string; treeName?: string; lastCheck?: number; lastUpload?: number };
+type Schedule = { mediaCount?: number; allowMobile?: boolean; mode: string; message: string; warning?: string; running?: boolean; treeName?: string; lastCheck?: number; lastUpload?: number };
 const schedule = ref<Schedule>({ mode: "off", message: "" });
+const automaticPanel = ref<InstanceType<typeof FeaturePanel>>();
+const mediaChoice = ref<HTMLInputElement>();
+const folderChoice = ref<HTMLInputElement>();
+async function manageAccess(source: "media" | "folder") {
+  automaticPanel.value?.reveal();
+  await nextTick();
+  const field = source === "media" ? mediaChoice.value : folderChoice.value;
+  field?.focus();
+  field?.scrollIntoView?.({ block: "center" });
+}
+defineExpose({ back: () => galleryView.value?.back() ?? false, schedule, manageAccess });
 const manualUpload = ref(Number(localStorage.getItem("backup.lastUpload") || 0));
 function timestamp(value?: number) {
   return value ? new Date(value).toLocaleString("zh-CN", {hour12:false}) : "暂无";
@@ -39,7 +49,7 @@ async function configure(mode?: string) {
   const id = ++request;
   changing.value = mode !== undefined;
   try {
-    const result = await invoke<Schedule>("media_backup", {folder:props.folder, mode});
+    const result = await invoke<Schedule>("media_backup", {folder:props.folder, mode, ...(harmony ? {defer:true} : {})});
     if (id === request && result) {
       schedule.value = result;
       if (mode !== undefined) {
@@ -61,13 +71,20 @@ async function changeNetwork(event: Event) {
   await configure(input.checked ? "allowMobile" : "wifiOnly");
   input.checked = !!schedule.value.allowMobile;
 }
+async function changeSource(event: Event, media: boolean) {
+  const input = event.target as HTMLInputElement;
+  const source = media ? "Media" : "Folder";
+  await configure((input.checked ? "pick" : "remove") + source);
+  // Cancelling the system picker leaves the grant unchanged.
+  input.checked = media ? !!schedule.value.mediaCount : !!schedule.value.treeName;
+}
 void invoke<boolean>("supports_file_backup").then(value => {
   if (!mounted || !value) return;
   android.value = true;
   const pending = pendingMode.value;
   void configure(!harmony && pending && ["images","videos","both"].includes(pending) ? pending : undefined);
   timer = setInterval(() => {
-    if (!changing.value && !document.hidden && (schedule.value.mode !== "off" || schedule.value.treeName || schedule.value.mediaCount)) void configure();
+    if (!changing.value && !document.hidden && (schedule.value.mode !== "off" || schedule.value.treeName || schedule.value.mediaCount || schedule.value.running)) void configure();
   }, 4000);
 });
 const scopes = ref<Scope[]>(readScopes() ?? ["files"]);
@@ -241,9 +258,12 @@ function upload(queue: Source[], preserve = false) {
           if (!valid()) return;
           queued.value.clear();
           progress.value = "";
+          if (preserve && !retryBatch) {
+            problems.value.push({ source: queue[0], message: "无法核对网盘备份，请重试。" });
+          }
           throw new Error("无法核对网盘文件名，已暂停本批上传。请重试。" + String(problem));
         }
-        if (!preserve) selected.value = [];
+        if (!preserve && !retryBatch) selected.value = [];
         let skipped = 0;
         batch.value = { done: 0, total: queue.length, name: "" };
         let failed = 0;
@@ -346,15 +366,15 @@ function download(file: Backup) {
           </template>
         </div>
       </FeaturePanel>
-      <FeaturePanel name="automatic" label="自动备份" :icon="RefreshCw" hint="备份范围、上传网络与检查记录"
+      <FeaturePanel ref="automaticPanel" name="automatic" label="自动备份" :icon="RefreshCw" hint="备份范围、上传网络与检查记录"
         :note="schedule.mode !== 'off' || schedule.treeName || schedule.mediaCount ? '已开启' : '未开启'" :pinned="!!scheduleError" collapsed>
         <div class="automatic">
           <fieldset class="choices" :disabled="changing">
             <legend>{{ harmony ? "前台自动备份 · 每小时检查" : "后台自动备份 · 每小时检查" }}</legend>
             <small v-if="harmony">首次选择后立即检查。已开始的任务会尝试在后台继续传输。若设备不支持保留文件夹授权，重启后请重新选择。</small>
             <label v-if="harmony">
-              <input type="checkbox" value="media" :checked="!!schedule.mediaCount"
-                @change="configure(($event.target as HTMLInputElement).checked ? 'pickMedia' : 'removeMedia')" />
+              <input ref="mediaChoice" type="checkbox" value="media" :checked="!!schedule.mediaCount"
+                @change="changeSource($event, true)" />
               相册中选定的照片和视频
             </label>
             <small v-if="harmony">仅备份你选择的相册项目。新增照片或视频需要重新选择。</small>
@@ -363,8 +383,8 @@ function download(file: Backup) {
                 @change="toggleAuto(mode, ($event.target as HTMLInputElement).checked)" />{{ title }}
             </label>
             <label>
-              <input type="checkbox" value="tree" :checked="!!schedule.treeName"
-                @change="configure(($event.target as HTMLInputElement).checked ? 'pickFolder' : 'removeFolder')" />
+              <input ref="folderChoice" type="checkbox" value="tree" :checked="!!schedule.treeName"
+                @change="changeSource($event, false)" />
               指定文件夹内所有文件
             </label>
           </fieldset>
@@ -379,13 +399,16 @@ function download(file: Backup) {
             允许使用移动网络自动上传
           </label>
           <small>{{ schedule.allowMobile ? "自动备份可能消耗移动流量。" : "仅在 Wi-Fi 下自动备份，手动上传不受限制。" }}</small>
-          <button v-if="pendingMode && scheduleError" class="secondary" type="button"
+          <button v-if="harmony && (schedule.treeName || schedule.mediaCount)" type="button" class="secondary"
+            :disabled="changing || schedule.running" @click="configure('check')">立即检查</button>
+          <button v-if="!harmony && pendingMode && scheduleError" class="secondary" type="button"
             :disabled="changing" @click="configure(pendingMode)">重试恢复后台备份</button>
           <div class="sync-times">
             <div>上次检查完成：{{ timestamp(schedule.lastCheck) }}</div>
             <div>上次上传完成：{{ timestamp(Math.max(manualUpload, schedule.lastUpload || 0)) }}</div>
           </div>
           <small role="status">{{ scheduleError || schedule.message || "勾选上方选项开启自动备份。" }}</small>
+          <small v-if="schedule.warning" role="alert">{{ schedule.warning }}</small>
         </div>
       </FeaturePanel>
       <CloudTargets :folder="folder" />

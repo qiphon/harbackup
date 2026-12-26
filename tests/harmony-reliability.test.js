@@ -44,7 +44,7 @@ describe('immutable content versions',()=>{
     const {invoke,replies,state,calls,native}=setup()
     await invoke('baidu_auth_status')
     const previous='autobackup-file-00000000-0000-0000-0000-000000000000-report.txt'
-    replies.push({list:[{...shared,server_filename:previous}]})
+    replies.push({list:[{...shared,path:"/apps/Backup/"+previous,server_filename:previous}]})
     const args={folder:'Backup',index:1,name:'report.txt'}
     const versions=new Set((await invoke('list_file_backups',args)).versions)
     replies.push({return_type:2},{return_type:2})
@@ -60,7 +60,8 @@ describe('immutable content versions',()=>{
   it('detects changes during a later hourly scan, even at the same file size',async()=>{
     vi.useFakeTimers()
     const {invoke,state,replies,calls}=setup()
-    const item={...shared,server_filename:backupName(shared.server_filename,state.digest)}
+    const filename=backupName(shared.server_filename,state.digest)
+    const item={...shared,path:"/apps/B/"+filename,server_filename:filename}
     replies.push({list:[item]})
     expect((await invoke('media_backup',{mode:'pickFolder',folder:'B'})).message).toContain('上传 0 · 跳过 1')
     state.digest='c'.repeat(64)
@@ -156,8 +157,8 @@ it('bounds thumbnail reuse by metadata, account and lifetime',async()=>{
 })
 it('closes a segmented video and permits a single direct player fallback',async()=>{
   const {invoke,list,replies,native}=setup()
-  await list({...shared,server_filename:'test.mp4',size:3024000})
-  const result={list:[{dlink:'https://d.pcs.baidu.com/sample'}]}
+  await list({...shared,path:'/test.mp4',server_filename:'test.mp4',size:3024000})
+  const result={list:[{fs_id:42,path:'/test.mp4',size:3024000,dlink:'https://d.pcs.baidu.com/sample'}]}
   replies.push(result,result)
   const stream=await invoke('drive_preview',selection)
   expect(stream).toMatchObject({segmented:true,url:'https://harbackup.invalid/local-id'})

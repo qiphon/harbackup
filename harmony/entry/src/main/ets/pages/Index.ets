@@ -1,3 +1,4 @@
+import { downloadDriveFile } from './DriveDownload';
 import { MediaRanges } from './MediaRanges';
 import { pasteboard } from '@kit.BasicServicesKit';
 import { Torrent } from './Torrent';
@@ -12,6 +13,8 @@ import { asset } from '@kit.AssetStoreKit';
 import { webview } from '@kit.ArkWeb';
 import { common } from '@kit.AbilityKit';
 import { Downloads } from './Downloads';
+import { BrowserMenu } from './BrowserMenu';
+import { bookmarkHead, menuRequest } from './BrowserTools';
 import { http, connection } from '@kit.NetworkKit';
 import { picker, fileIo as fs } from '@kit.CoreFileKit';
 import { util, buffer } from '@kit.ArkTS';
@@ -20,12 +23,14 @@ import { cryptoFramework } from '@kit.CryptoArchitectureKit';
 const CHUNK = 4 * 1024 * 1024;
 interface Args extends CloudArgs {
   checksum?: string;
+  config?: boolean;
   includeFolder?: boolean;
   includeMedia?: boolean;
   id: string;
   color?: string;
   url: string;
   userAgent?: string;
+  desktop?: boolean;
   mode: string;
   name: string;
   index: number;
@@ -35,7 +40,7 @@ interface Args extends CloudArgs {
   text?: string;
   part?: number;
 }
-interface Hashes { hashes: string[]; size: number; digest: string }
+interface Hashes { hashes: string[]; size: number; digest: string; contentMd5: string }
 
 function utf8(text: string): Uint8Array {
   return new util.TextEncoder().encodeInto(text);
@@ -52,8 +57,8 @@ class Bridge {
 
   private controller: webview.WebviewController;
   private context: common.UIAbilityContext;
-  private openPage: (url: string, ua: string, color: string, size: number) => void;
-  constructor(controller: webview.WebviewController, context: common.UIAbilityContext, openPage: (url: string, ua: string, color: string, size: number) => void) {
+  private openPage: (url: string, ua: string, color: string, size: number, desktop: boolean) => void;
+  constructor(controller: webview.WebviewController, context: common.UIAbilityContext, openPage: (url: string, ua: string, color: string, size: number, desktop: boolean) => void) {
     this.backups = new BackupSources(context);
     this.lan = new Lan(controller, context);
     this.updates = new Updates(context);
@@ -109,6 +114,7 @@ class Bridge {
   private async hash(a: Args): Promise<Hashes> {
     const hashes: string[] = [];
     const content = cryptoFramework.createMd('SHA256');
+    const md5 = cryptoFramework.createMd('MD5');
     const text = a.text !== undefined ? utf8(a.text) : undefined;
     const file = text ? undefined : await fs.open(this.source(a.index), fs.OpenMode.READ_ONLY);
     try {
@@ -122,6 +128,7 @@ class Bridge {
           throw new Error('read');
         }
         await content.update({ data: bytes });
+        await md5.update({ data: bytes });
         const md = cryptoFramework.createMd('MD5');
         await md.update({ data: bytes });
         hashes.push(buffer.from((await md.digest()).data).toString('hex'));
@@ -130,13 +137,14 @@ class Bridge {
         const last = await fs.stat(file.fd);
         if (last.size !== size || last.mtime !== info.mtime || last.ctime !== info.ctime) throw new Error('changed');
       }
-      return { size: size, hashes: hashes, digest: buffer.from((await content.digest()).data).toString('hex') };
+      return { size: size, hashes: hashes, contentMd5: buffer.from((await md5.digest()).data).toString('hex'),
+        digest: buffer.from((await content.digest()).data).toString('hex') };
     } finally {
       if (file) await fs.close(file);
     }
   }
 
-  private async request(a: Args, save: boolean): Promise<Object> {
+  private async request(a: Args): Promise<Object> {
     if (!/^https:\/\/(openapi|pan|d\.pcs)\.baidu\.com\//.test(a.url)) throw new Error('origin');
     let body: string | ArrayBuffer = a.body ?? '';
     let type = 'application/x-www-form-urlencoded';
@@ -158,11 +166,10 @@ class Bridge {
       const options: http.HttpRequestOptions = {
         method: body === '' ? http.RequestMethod.GET : http.RequestMethod.POST,
         header: { 'User-Agent': 'pan.baidu.com', 'Content-Type': type },
-        expectDataType: save ? http.HttpDataType.ARRAY_BUFFER : http.HttpDataType.STRING,
+        expectDataType: http.HttpDataType.STRING,
         usingCache: false, readTimeout: 60000
       };
       if (body !== '') options.extraData = body;
-      if (save) return await this.save(client, a, options);
       const result = await client.request(a.url, options);
       if (a.url.startsWith('https://openapi.baidu.com/oauth/2.0/token?')) {
         if (result.responseCode === 429) return JSON.stringify({ error: 'slow_down' });
@@ -171,39 +178,6 @@ class Bridge {
       if (result.responseCode !== 200) throw new Error('http');
       return result.result;
     } finally { client.destroy(); }
-  }
-
-  private async save(client: http.HttpRequest, a: Args, options: http.HttpRequestOptions): Promise<boolean> {
-    const config = new picker.DocumentSaveOptions();
-    config.newFileNames = [a.name.replace(/[\\/]/g, '_')];
-    const paths = await new picker.DocumentViewPicker(this.context).save(config);
-    if (!paths.length) return false;
-    const file = await fs.open(paths[0], fs.OpenMode.WRITE_ONLY | fs.OpenMode.TRUNC);
-    let count = 0;
-    let notified = 0;
-    let failed = false;
-    try {
-      client.on('dataReceive', (bytes: ArrayBuffer) => {
-        if (failed) return;
-        try {
-          const n = fs.writeSync(file.fd, bytes);
-          count += n;
-          failed = n !== bytes.byteLength;
-          const now = Date.now();
-          if (!failed && now - notified >= 500) {
-            notified = now;
-            this.controller.runJavaScript('globalThis.harmonyTransferProgress?.(' +
-              JSON.stringify(a.id) + ',' + count.toString() + ')').catch(() => {});
-          }
-        } catch { failed = true; }
-      });
-      const status = await client.requestInStream(a.url, options);
-      if (status !== 200 || failed || count !== a.size) throw new Error('download');
-      return true;
-    } catch {
-      fs.truncateSync(file.fd, 0);
-      throw new Error('download');
-    } finally { await fs.close(file); }
   }
 
   private async perform(action: string, a: Args): Promise<Object> {
@@ -297,7 +271,8 @@ class Bridge {
       case 'scanFolder': return this.backups.scan(a.includeFolder === true, a.includeMedia === true);
       case 'wifi': {
         const caps = await connection.getNetCapabilities(await connection.getDefaultNet());
-        return caps.bearerTypes.includes(connection.NetBearType.BEARER_WIFI);
+        return caps.bearerTypes.includes(connection.NetBearType.BEARER_WIFI) &&
+          !caps.bearerTypes.includes(connection.NetBearType.BEARER_CELLULAR);
       }
       case 'downloads': return this.downloads.list();
       case 'cancelDownload': return this.downloads.cancel(a.id);
@@ -305,11 +280,20 @@ class Bridge {
       case 'uuid': return util.generateRandomUUID();
       case 'pick': return this.backups.pick(a.mode, a.append);
       case 'hash': return this.hash(a);
-      case 'request': return this.request(a, false);
-      case 'save': return this.request(a, true);
+      case 'request':
+        if (a.config) return downloadDriveFile(this.context, {
+          url: a.url, name: a.name, size: a.size, checksum: a.checksum, config: true
+        }, () => {});
+        return this.request(a);
+      case 'save':
+        return downloadDriveFile(this.context, { url: a.url, name: a.name, size: a.size, checksum: a.checksum }, (count: number) => {
+          this.controller.runJavaScript('globalThis.harmonyTransferProgress?.(' +
+            JSON.stringify(a.id) + ',' + count.toString() + ')').catch(() => {});
+        });
+      case 'bookmarkTitle': return bookmarkHead(a.url);
       case 'open':
         if (!/^https?:\/\//.test(a.url)) throw new Error('scheme');
-        this.openPage(a.url, a.userAgent ?? '', a.color ?? '#105442', a.size || 58);
+        this.openPage(a.url, a.userAgent ?? '', a.color ?? '#105442', a.size || 58, a.desktop === true);
         return true;
       case 'exit': await this.context.terminateSelf(); return true;
       default: throw new Error('action');
@@ -326,6 +310,10 @@ struct Index {
   private controller: webview.WebviewController = new webview.WebviewController();
   @State private pageUrl: string = '';
   private pageUA: string = '';
+  private pageScripts: ScriptItem[] = [];
+  private progressTimer: number = -1;
+  @State private downloadBadge: string = '';
+  @State private downloadDetail: string = '';
   @State private dotColor: string = '#105442';
   @State private dotSize: number = 58;
   @State private loading: boolean = false;
@@ -339,6 +327,7 @@ struct Index {
 
   private closePage(tools: boolean = false, magnet: string = ''): void {
     const address = magnet || (tools ? this.browser.getUrl() : '');
+    clearInterval(this.progressTimer);
     // Only clear the external, private session. The local app owns the normal profile.
     let cookies: string = 'unconfirmed';
     let storage: string = 'unconfirmed';
@@ -381,6 +370,7 @@ struct Index {
 
   private async scanAddress(): Promise<void> {
     this.menu = false;
+    const target = this.browser;
     try {
       const result = await scanBarcode.startScanForResult(getContext(this) as common.UIAbilityContext, {
         scanTypes: [scanCore.ScanType.QR_CODE], enableAlbum: true
@@ -390,7 +380,8 @@ struct Index {
         this.getUIContext().getPromptAction().showToast({ message: '请选择有效的 HTTP 或 HTTPS 网址二维码' });
         return;
       }
-      this.browser.loadUrl(url);
+      const checked = await menuRequest(this.controller, 'navigate', url);
+      if (checked.url && this.pageUrl && target === this.browser) target.loadUrl(checked.url);
     } catch { /* Cancelled or no active browser. */ }
   }
 
@@ -408,11 +399,31 @@ struct Index {
     this.y = Math.min(0, Math.max(this.dotSize - this.pageHeight, y));
   }
 
+  aboutToDisappear(): void {
+    clearInterval(this.progressTimer);
+  }
+
+  private updateProgress(): void {
+    const status = this.bridge.downloads.activity();
+    this.downloadBadge = status.badge;
+    this.downloadDetail = status.detail;
+  }
+
   private browser: webview.WebviewController = new webview.WebviewController();
   private bridge: Bridge = new Bridge(this.controller, getContext(this) as common.UIAbilityContext,
-    (url: string, ua: string, color: string, size: number) => {
+    (url: string, ua: string, color: string, size: number, desktop: boolean) => {
       this.browser = new webview.WebviewController();
       this.pageUA = ua;
+      this.pageScripts = [];
+      const scripts = ['browser-video.js', 'github-artifacts.js'];
+      if (desktop) scripts.push('desktop-viewport.js');
+      for (const name of scripts) {
+        const bytes = getContext(this).resourceManager.getRawFileContentSync(name);
+        this.pageScripts.push({ script: buffer.from(bytes).toString('utf8'), scriptRules: ['*'] });
+      }
+      clearInterval(this.progressTimer);
+      this.updateProgress();
+      this.progressTimer = setInterval(() => this.updateProgress(), 750);
       this.dotColor = color;
       this.dotSize = size;
       this.loading = true;
@@ -458,6 +469,7 @@ struct Index {
         Stack({ alignContent: Alignment.BottomEnd }) {
           Web({ src: this.pageUrl, controller: this.browser, incognitoMode: true })
             .width('100%').height('100%')
+            .javaScriptOnDocumentStart(this.pageScripts)
             .onPageBegin(() => { this.loading = true; })
             .onPageEnd(() => { this.loading = false; })
             .onShowFileSelector((event) => event ? this.selectWebFiles(event) : false)
@@ -473,9 +485,17 @@ struct Index {
                 this.closePage(false, url);
                 return true;
               }
+              if (url.includes('#ab-sha256=')) {
+                try {
+                  if (event.data.isRequestGesture() && event.data.getRequestMethod() === 'GET' &&
+                    this.bridge.downloads.archive(this.browser.getUrl(), url)) return true;
+                } catch {}
+                this.getUIContext().getPromptAction().showToast({ message: '无法开始校验下载，请从对应的 Actions 页面重新选择。' });
+                return true;
+              }
               return !/^https?:\/\//i.test(url);
             })
-          Button(this.loading ? '加载' : '•••', { type: ButtonType.Circle })
+          Button(this.downloadBadge || (this.loading ? '加载' : '•••'), { type: ButtonType.Circle })
             .width(this.dotSize).height(this.dotSize).fontSize(13).backgroundColor(this.dotColor)
             .offset({ x: this.x, y: this.y }).accessibilityText('浏览器菜单')
             .onClick(() => { this.menu = !this.menu; })
@@ -489,13 +509,14 @@ struct Index {
               AppStorage.setOrCreate('browserY', this.y);
             }))
           if (this.menu) {
-            Column({ space: 10 }) {
-              Button('扫码打开网址').onClick(() => { this.scanAddress(); })
-              Button('刷新').onClick(() => { this.menu = false; this.browser.refresh(); })
-              Button('书签与下载').onClick(() => this.closePage(true))
-              Button('关闭浏览器').onClick(() => this.closePage())
-              Button('收起').onClick(() => { this.menu = false; })
-            }.padding(16).backgroundColor(Color.White).borderRadius(16).margin(12)
+            BrowserMenu({
+              local: this.controller,
+              browser: this.browser,
+              progress: this.downloadDetail,
+              dismiss: () => { this.menu = false; },
+              close: (tools: boolean, magnet: string) => this.closePage(tools, magnet),
+              scan: () => { this.scanAddress(); }
+            })
           }
         }.width('100%').height('100%').onAreaChange((oldArea, area) => {
           this.pageWidth = Number(area.width);

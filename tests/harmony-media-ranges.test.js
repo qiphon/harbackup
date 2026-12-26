@@ -62,6 +62,15 @@ function setup(size = length) {
 
 afterEach(() => vi.useRealTimers())
 
+it.each([['mp3','audio/mpeg'],['m4a','audio/mp4'],['opus','audio/ogg'],['flac','audio/flac'],
+  ['mkv','video/x-matroska'],['3gp','video/3gpp'],['ogv','video/ogg']])(
+  'opens a segmented %s stream with the correct MIME type', (ext,mime) => {
+    const {media,get}=setup()
+    const url=media.open('https://cdn.baidupcs.com/file',length,'sample.'+ext)
+    expect(get('',{method:'HEAD',url}).mime).toBe(mime)
+    media.clear()
+  })
+
 it('scopes opaque playback tickets to the local subresource and expires idle sessions', () => {
   const { media, session, ticket, get } = setup()
   expect(ticket).toMatch(/^https:\/\/harbackup\.invalid\/media\/random-/)

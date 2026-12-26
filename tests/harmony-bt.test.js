@@ -127,3 +127,30 @@ it('keeps the committed offset when the existing data cannot be read for verific
   await vi.waitFor(async()=>expect((await command({action:'list'}))[0]).toMatchObject({state:'error',done:5}))
   expect(JSON.parse(saved)[0].done).toBe(5)
 })
+
+it('reads hybrid seeds with binary piece-layer keys and excludes padding while preserving export offsets',()=>{
+  const files='d6:lengthi2e4:pathl1:aee' +
+    'd4:attr1:p6:lengthi1e4:pathl4:.pad1:1ee' +
+    'd6:lengthi2e4:pathl1:bee'
+  const mixedInfo=join(enc('d5:filesl'+files+'e12:meta versioni2e4:name4:demo12:piece lengthi5e6:pieces20:'),sha1(payload),enc('e'))
+  const hybrid=join(enc('d8:announce'+tracker.length+':'+tracker+'4:info'),mixedInfo,
+    enc('12:piece layersd32:'),new Uint8Array(32).fill(255),enc('64:'),new Uint8Array(64),enc('ee'))
+  const result=source(hybrid)
+  expect(result.key).toBe(bytesToHex(sha1(mixedInfo)))
+  expect(result.meta).toMatchObject({total:5,files:[{name:'a',size:2,offset:0},{name:'b',size:2,offset:3}]})
+})
+
+it.each(['4:attr1:l','12:symlink pathl4:teste'])('refuses symlinks in local seeds: %s',field=>{
+  const unsafe=join(enc('d8:announce'+tracker.length+':'+tracker+'4:infod'+field),info.subarray(1),enc('e'))
+  expect(()=>source(unsafe)).toThrow()
+})
+
+it('returns the newest task first and rejects ambiguous source selections and invalid subdirectories',async()=>{
+  const saved=[{id:1},{id:2}]
+  const native=vi.fn()
+  const cmd=createDownloads(native,{getItem:()=>JSON.stringify(saved)})
+  expect((await cmd({action:'list'})).map(t=>t.id)).toEqual([2,1])
+  await expect(cmd({action:'add',magnet,bytes:Array.from(seed)})).rejects.toContain('一个种子')
+  await expect(cmd({action:'add',magnet,folder:'../bad'})).rejects.toContain('单层子目录')
+  expect(native).not.toHaveBeenCalled()
+})

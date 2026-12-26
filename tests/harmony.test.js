@@ -52,8 +52,8 @@ it('preserves large IDs and restricts preview and saving to listed files',async(
   const id='987654321012345678'
   expect(items[0].id).toBe(id)
   await expect(invoke('drive_preview',{directory:'/other',id})).rejects.toBeTruthy()
-  const data={list:[{dlink:'https://d.pcs.baidu.com/file'}]}
-  replies.push(data,data,{list:[{dlink:'https://baidu.com.example.org/'}]})
+  const data={list:[{fs_id:id,path:'/a.mp3',size:25,dlink:'https://d.pcs.baidu.com/file'}]}
+  replies.push(data,data,{list:[{...data.list[0],dlink:'https://baidu.com.example.org/'}]})
   expect((await invoke('drive_preview',{directory:'/',id})).url).toContain('access_token=TOKEN')
   await invoke('drive_close',{ticket:id})
   await invoke('drive_download',{directory:'/',id})
@@ -68,8 +68,9 @@ it('maps backup names, pagination and cloud config without executing imported li
   const page=await invoke('list_file_backups',{folder,offset:100})
   expect(page.has_more).toBe(true)
   expect(page.names[1]).toBe('a.jpg')
-  const data={list:[{dlink:'https://d.pcs.baidu.com/f'}]}
-  replies.push(data,{schema_version:1,lan_display_name:'Phone',homepage:'https://example.org/'},data,{schema_version:2,bookmarks:['javascript:alert(1)']},data)
+  const data={list:[{fs_id:1,path:'/apps/Backup/autobackup-config-'+uuid+'.json',size:1,dlink:'https://d.pcs.baidu.com/f'}]}
+  replies.push(data,{schema_version:1,lan_display_name:'Phone',homepage:'https://example.org/'},data,{schema_version:2,bookmarks:['javascript:alert(1)']},
+    {list:[{...data.list[0],fs_id:2,path:'/apps/Backup/autobackup-file-'+uuid+'-a.jpg'}]})
   expect(await invoke('read_cloud_config',{folder,id:'1'})).toMatchObject({lan_display_name:'Phone',homepage:'https://example.org/'})
   await expect(invoke('read_cloud_config',{folder,id:'1'})).rejects.toBeTruthy()
   expect(await invoke('download_backup_file',{folder,id:'2'})).toBe(true)
@@ -96,6 +97,13 @@ it('backs up name and bookmarks without account secrets',async()=>{
   const data=native.mock.calls.find(([action])=>action==='hash')[1].text
   expect(JSON.parse(data)).toMatchObject({schema_version:2,lan_display_name:'Phone',bookmarks:[],homepage:'https://example.org/'})
   expect(data).not.toMatch(/TOKEN|SECRET/)
+})
+it('does not upload a configuration larger than the restore limit in UTF-8',async()=>{
+  const {invoke,login,native}=setup()
+  await login()
+  const bookmarks=Array.from({length:2048},(_,i)=>({url:'https://example.org/'+i+'/'+'图'.repeat(700)}))
+  await expect(invoke('backup_configuration',{folder:'Backup',bookmarks})).rejects.toContain('4 MiB')
+  expect(native.mock.calls.some(([action])=>action==='hash')).toBe(false)
 })
 it.each(['..','a/b','a\\b',''])('rejects unsafe app folder %s',async folder=>{
   await expect(setup().invoke('backup_configuration',{folder})).rejects.toBeTruthy()
@@ -197,7 +205,7 @@ it('backs up only public LAN device fields, styles and UA and restores validated
   expect(config.browser).toEqual(browser)
   replies.push({list:[{fs_id:1,size:500,server_filename:'autobackup-config-'+uuid+'.json'}]})
   await invoke('list_file_backups',{folder})
-  const data={list:[{dlink:'https://d.pcs.baidu.com/file'}]}
+  const data={list:[{fs_id:1,path:'/apps/Backup/autobackup-config-'+uuid+'.json',size:500,dlink:'https://d.pcs.baidu.com/file'}]}
   replies.push(data,config,data,{...config,browser:{...browser,size:400}})
   expect(await invoke('read_cloud_config',{folder,id:'1'})).toMatchObject({browser,lan_devices:devices})
   await expect(invoke('read_cloud_config',{folder,id:'1'})).rejects.toBeTruthy()
@@ -262,4 +270,78 @@ it('opens a scanned room once and rejects public or unrelated QR codes', async()
     await expect(invoke('lan_scan_pair')).rejects.toBeTruthy()
   }
   expect(native.mock.calls.filter(([action])=>action==='open')).toHaveLength(1)
+})
+
+it('caps device authorization at 30 minutes, trims keys and rejects duplicate starts',async()=>{
+  vi.useFakeTimers()
+  const {invoke,replies,store,requests}=setup()
+  replies.push({user_code:'display',device_code:'private',expires_in:86400})
+  const start=()=>invoke('baidu_start_device_auth',{appKey:' app ',secretKey:' secret '})
+  await start()
+  expect(JSON.parse(store.get('asset'))).toEqual({appKey:'app',secretKey:'secret'})
+  await expect(start()).rejects.toContain('取消')
+  expect(requests).toHaveLength(1)
+  vi.advanceTimersByTime(1800000)
+  await expect(invoke('baidu_open_device_page')).rejects.toContain('获取')
+  expect((await invoke('baidu_auth_status')).status).toBe('idle')
+})
+
+it('lists only backups, preserves unfiltered paging and restores the original file name',async()=>{
+  const {invoke,login,replies,native}=setup()
+  await login()
+  const name='autobackup-file-'+uuid+'-报告.txt'
+  const path='/apps/Test/'+name
+  const dlink='https://download.baidupcs.com/abc'
+  const md5='a'.repeat(32)
+  const item={fs_id:5,server_filename:name,path,size:32,md5}
+  replies.push({list:[item,{fs_id:6,path:'/apps/Test/notes.txt',size:3},
+    ...Array.from({length:98},(_,index)=>({fs_id:index+7,path:'/other/path',size:1}))]})
+  const page=await invoke('list_file_backups',{folder:' Test '})
+  expect(page.files.map(f=>f.name)).toEqual(['报告.txt'])
+  expect(page.has_more).toBe(true)
+  expect(page.names).toEqual(['报告.txt','notes.txt'])
+  const args={folder:'Test',id:'5'}
+  for (const bad of [{fs_id:6},{path:'/other/'+name},{size:42},{isdir:1},{md5:'b'.repeat(32)},
+     {dlink:'https://pan.baidu.com:444/file'},{dlink:'https://x@pan.baidu.com/file'}]) {
+    replies.push({list:[{...item,dlink,...bad}]})
+    await expect(invoke('download_backup_file',args)).rejects.toBeTruthy()
+  }
+  expect(native.mock.calls.some(([cmd])=>cmd==='save')).toBe(false)
+  replies.push({list:[{...item,dlink}]})
+  expect(await invoke('download_backup_file',args)).toBe(true)
+  expect(native).toHaveBeenLastCalledWith('save',expect.objectContaining({name:'报告.txt',size:32,checksum:md5}))
+})
+
+it('limits image previews to 32 MiB, prevents empty playback and uses native audio ranges',async()=>{
+  const {invoke,login,replies,native}=setup()
+  await login()
+  for (const [name,size] of [['empty.mp4',0],['huge.jpg',33554433],['notes.txt',27],['music.flac',2000000]]) {
+    const f={fs_id:1,path:'/'+name,size}
+    replies.push({list:[f]},{list:[{...f,dlink:'https://d.pcs.baidu.com/f'}]})
+    await invoke('drive_list',{directory:'/'})
+    const preview=invoke('drive_preview',{id:'1',directory:'/'})
+    if (name==='music.flac') await preview
+    else await expect(preview).rejects.toBeTruthy()
+  }
+  expect(native.mock.calls.filter(([op])=>op==='mediaOpen')).toHaveLength(1)
+})
+
+it('checks a complete cloud configuration before restoring any data and keeps legacy URL bookmarks usable',async()=>{
+  const {invoke,login,replies}=setup()
+  await login()
+  const args={folder:'Backup',id:'1'}
+  const item={fs_id:1,size:500,path:'/apps/Backup/autobackup-config-'+uuid+'.json'}
+  replies.push({list:[item]})
+  await invoke('list_file_backups',args)
+  const read=data=>{
+    replies.push({list:[{...item,dlink:'https://pan.baidu.com/config'}]},{schema_version:2,...data})
+    return invoke('read_cloud_config',args)
+  }
+  for (const bad of [{homepage:'http://ipc.localhost/'},{homepage:'http://127.0.0.1:1420/'},
+    {bookmarks:[{url:'https://example.org/',category:'x'.repeat(33)}]},
+    {bookmarks:['http://asset.localhost/']},{lan_display_name:'手'.repeat(33)}]) {
+    await expect(read(bad)).rejects.toBeTruthy()
+  }
+  expect(await read({bookmarks:['https://example.org/'],lan_display_name:'a'.repeat(96)}))
+    .toMatchObject({bookmarks:[{url:'https://example.org/',title:''}]})
 })

@@ -2,7 +2,13 @@
 import FeaturePanel from "./FeaturePanel.vue";
 import { invoke } from "./diagnostics";
 import { computed, onMounted, onUnmounted, ref } from "vue";
-import { ArrowUpRight, Image, ShieldCheck, Settings, BatteryCharging, MousePointer2, Wallpaper } from "@lucide/vue";
+import { ArrowUpRight, Folder, Image, ShieldCheck, Settings, BatteryCharging, MousePointer2, Wallpaper } from "@lucide/vue";
+
+const props = defineProps<{
+  pickerAccess?: boolean;
+  selection?: { mediaCount?: number; treeName?: string; warning?: string };
+}>();
+const emit = defineEmits<{ manage: [source: "media" | "folder"]; connect: [] }>();
 
 type MediaStatus = "prompt" | "denied" | "limited" | "granted" | "restricted";
 type BackgroundStatus = "available" | "disabled" | "restricted" | "system_managed";
@@ -71,6 +77,7 @@ function onVisibility() {
 }
 
 onMounted(() => {
+  if (props.pickerAccess) return;
   void refresh();
   window.addEventListener("focus", onVisibility);
   document.addEventListener("visibilitychange", onVisibility);
@@ -83,7 +90,32 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <FeaturePanel v-if="state" class="permissions" name="permissions" :icon="ShieldCheck" label="备份权限"
+  <FeaturePanel v-if="pickerAccess" class="permissions" name="permissions" :icon="ShieldCheck" label="备份权限"
+    :pinned="!!selection?.warning" hint="查看已选相册项目和文件夹" collapsed>
+    <p>通过系统选择器授权。手动上传只读取本次选择，自动备份只检查下列范围。</p>
+    <template v-if="selection">
+      <div class="permission-row">
+        <Image :size="18" aria-hidden="true" />
+        <div>
+          <strong>照片与视频</strong>
+          <p>{{ selection.mediaCount ? "已选 " + selection.mediaCount + " 项" : "未选择" }}</p>
+        </div>
+        <button type="button" @click="emit('manage', 'media')">管理相册</button>
+      </div>
+      <div class="permission-row">
+        <Folder :size="18" aria-hidden="true" />
+        <div>
+          <strong>文件夹</strong>
+          <p>{{ selection.treeName || "未选择" }}</p>
+        </div>
+        <button type="button" @click="emit('manage', 'folder')">管理文件夹</button>
+      </div>
+      <p v-if="selection.warning" role="alert">{{ selection.warning }}</p>
+    </template>
+    <button v-else type="button" class="secondary" @click="emit('connect')">连接网盘后选择备份范围</button>
+    <p class="permission-hint">前台每小时检查一次。传输开始后会申请在后台继续，运行时长由系统决定。</p>
+  </FeaturePanel>
+  <FeaturePanel v-else-if="state" class="permissions" name="permissions" :icon="ShieldCheck" label="备份权限"
     :pinned="working || !!error" hint="管理媒体访问和后台运行权限">
     <div :aria-busy="working">
       <div class="permission-row">
@@ -131,7 +163,7 @@ onUnmounted(() => {
 .permission-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
 .permission-row { padding-block: 14px; border-bottom: 1px solid var(--border); }
 .permission-row:first-child { padding-top: 0; }
-.permission-row div { flex: 1; min-width: 0; }
+.permission-row div { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .permission-row button { flex-shrink: 0; }
 .permission-row .granted { color: var(--primary); }
 .permission-row svg { color: var(--primary); }

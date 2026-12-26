@@ -5,6 +5,7 @@ import worker, { MessageEvents } from '@ohos.worker';
 import { util, buffer } from '@kit.ArkTS';
 import { fileIo as fs } from '@kit.CoreFileKit';
 import { socket } from '@kit.NetworkKit';
+import { BusinessError } from '@kit.BasicServicesKit';
 import { LanEvent, LanJob, LanReply, privateIp } from '../pages/LanProtocol';
 
 const port = worker.workerPort;
@@ -168,7 +169,14 @@ async function handle(job: LanJob): Promise<number> {
         if (server !== listener || !host || clients.size >= 48) peer.close().catch(() => {});
         else new Client(peer);
       });
-      await listener.listen({ address: job.ip, port: 45873 });
+      // One-off links are unadvertised. A sharing session prefers the standard
+      // port, but can use a system-assigned port if another listener owns it.
+      try {
+        await listener.listen({ address: job.ip, port: roomCode ? 45873 : 0 });
+      } catch (error) {
+        if (!roomCode || (error as BusinessError).code !== 2303198 || server !== listener) throw new Error('listen');
+        await listener.listen({ address: job.ip, port: 0 });
+      }
       // Coalesce small network fragments without staging whole uploads.
       await listener.setExtraOptions({ receiveBufferSize: 65536 }).catch(() => {});
       const local = await listener.getLocalAddress();

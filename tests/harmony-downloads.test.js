@@ -24,7 +24,7 @@ function start(existing=[]) {
         onDownloadFailed(fn){callbacks.fail=fn}
         onDownloadFinish(fn){callbacks.finish=fn}
       },
-      WebDownloadManager:{resumeDownload}
+      WebDownloadManager:{resumeDownload,setDownloadDelegate:vi.fn()}
     }},
     '@kit.CoreFileKit':{fileIo:fs,picker:{
       DocumentSaveOptions:class {},DocumentViewPicker:class {save=save}
@@ -122,4 +122,15 @@ it('retains a bounded set of saved torrent seeds separately from ordinary histor
   expect(()=>jobs.seed('0')).toThrow()
   expect(jobs.seed('8')).toBe('/cache/web-temp10')
   expect(fs.unlink).toHaveBeenCalledWith('/cache/web-temp2')
+})
+
+it('shows the active download on the floating menu without inventing a percentage for unknown sizes',async()=>{
+  const {jobs,item,callbacks}=start()
+  callbacks.update({...item,getTotalBytes:()=>-1})
+  expect(jobs.activity()).toEqual({badge:'下载',detail:'a_b.png · 5 B'})
+  callbacks.update(item)
+  expect(jobs.activity()).toEqual({badge:'50%',detail:'a_b.png · 5 B / 10 B'})
+  callbacks.finish(item)
+  expect(jobs.activity().badge).toBe('保存')
+  await vi.waitFor(()=>expect(jobs.activity()).toEqual({badge:'',detail:''}))
 })

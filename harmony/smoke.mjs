@@ -42,6 +42,18 @@ try {
   assert.equal(tabs[0].textContent.trim(),'文件备份')
   assert.ok(native.includes('credentials'))
   has('[data-panel="targets"]')
+  const permissions=doc.querySelector('[data-panel="permissions"]')
+  permissions.querySelector('button').click()
+  await tick()
+  const automatic=doc.querySelector('[data-panel="automatic"]')
+  for (const [label,value] of [['管理相册','media'],['管理文件夹','tree']]) {
+    const link=[...permissions.querySelectorAll('button')].find(button=>button.textContent===label)
+    link.click()
+    await tick()
+    assert.equal(automatic.querySelector('button').getAttribute('aria-expanded'),'true')
+    assert.equal(doc.activeElement,automatic.querySelector('input[value="'+value+'"]'))
+  }
+  assert.ok(!native.includes('autoFolder') && !native.includes('autoMedia'))
   const transferButton=doc.querySelector('[data-panel="transfers"] button')
   transferButton.focus()
   assert.equal(doc.activeElement,transferButton)

@@ -12,11 +12,19 @@ const named = /^(Enter|Tab|Delete|Backspace|Arrow(Left|Right|Up|Down)|Home|End|P
 const integer = (n, min, max) => Number.isInteger(n) && n >= min && n <= max
 
 function packetFor(channel, packet) {
-  const { x, y, buttons, wheel, horizontal = 0, stroke } = packet
+  const { x, y, buttons, wheel, horizontal = 0, stroke, gesture } = packet
   if (!integer(x, 0, 65535) || !integer(y, 0, 65535) || !integer(buttons, 0, 7) ||
       !integer(wheel, -8, 8) || !integer(horizontal, -8, 8) ||
       (channel === 'typing' && (!stroke || x || y || buttons || wheel || horizontal))) throw '输入数据无效'
   const output = { x, y, buttons, wheel, horizontal }
+  if (gesture) {
+    const { kind, phase, delta } = gesture
+    if (channel === 'typing' || stroke || kind !== 'zoom' || !['begin', 'change', 'end'].includes(phase) ||
+        !Number.isFinite(delta) || Math.abs(delta) > 1 || (phase !== 'change' && delta !== 0)) throw '手势无效'
+    output.gesture = { kind, phase, delta }
+    // The desktop may emulate zoom using shortcuts only with a keyboard grant.
+    if (channel === 'keyboard') output.gesture_keys = true
+  }
   if (stroke) {
     const { key, primary, ctrl, alt, shift, physical } = stroke
     if (channel === 'pointer' || typeof key !== 'string' ||

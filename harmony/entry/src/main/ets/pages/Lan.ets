@@ -1,6 +1,6 @@
 import { webview } from '@kit.ArkWeb';
 import { common } from '@kit.AbilityKit';
-import { socket, connection } from '@kit.NetworkKit';
+import { socket, connection, mdns } from '@kit.NetworkKit';
 import { picker, fileIo as fs } from '@kit.CoreFileKit';
 import { util, buffer } from '@kit.ArkTS';
 import { asset } from '@kit.AssetStoreKit';
@@ -19,11 +19,18 @@ interface Adapter {
 interface LocalAddress {
   port: number;
   discovery: boolean;
+  bonjour: boolean;
   direct: boolean;
+}
+interface NearbyDevice {
+  name: string;
+  ip: string;
+  port: number;
 }
 
 const b64 = new util.Base64Helper();
 const limit = 262144;
+const serviceType = '_autobackup._tcp';
 
 // The ArkWeb bridge uses opaque ids only. Network paths and file names never
 // select a local file. Session credentials stay in the system asset store.
@@ -35,6 +42,9 @@ export class Lan {
   private jobs: Map<number, Pending> = new Map();
   private seq: number = 0;
   private udp?: socket.UDPSocket;
+  private browser?: mdns.DiscoveryService;
+  private advertised?: mdns.LocalServiceInfo;
+  private services: Map<string, mdns.LocalServiceInfo> = new Map();
   private sockets: Map<string, socket.TCPSocket> = new Map();
   private idle: Map<string, number> = new Map();
   private pending: number = 0;
@@ -145,7 +155,73 @@ export class Lan {
     }
   }
 
-  private async start(ip: string, code: string): Promise<LocalAddress> {
+  // Match the desktop and iOS DNS-SD records. Only a display name and TCP
+  // endpoint are public. Pairing still requires a separate authenticated grant.
+  private async advertise(service: mdns.LocalServiceInfo, epoch: number): Promise<void> {
+    const registered = await mdns.addLocalService(this.context, service);
+    if (epoch === this.epoch) this.advertised = registered;
+    else await mdns.removeLocalService(this.context, registered);
+  }
+
+  private discover(name: string, port: number): void {
+    const serviceName = 'autobackup-' + util.generateRandomUUID().replace(/-/g, '').toLowerCase();
+    const attr: mdns.ServiceAttribute = { key: 'name', value: Array.from(new util.TextEncoder().encodeInto(name)) };
+    const service: mdns.LocalServiceInfo = {
+      serviceType, serviceName, port, host: { address: this.ip }, serviceAttribute: [attr]
+    };
+    this.advertise(service, this.epoch).catch(() => {});
+    try {
+      const browser = mdns.createDiscoveryService(this.context, serviceType);
+      this.browser = browser;
+      browser.on('serviceFound', (found: mdns.LocalServiceInfo) => {
+        const key = found.serviceName;
+        if (browser !== this.browser || !key || key === serviceName ||
+          this.services.size >= 128 || this.services.has(key)) return;
+        // A lost service or a stopped listener must not be revived by a late resolve.
+        const query: mdns.LocalServiceInfo = { serviceType, serviceName: key };
+        this.services.set(key, query);
+        this.resolveService(query).catch(() => {
+          if (this.services.get(key) === query) this.services.delete(key);
+        });
+      });
+      browser.on('serviceLost', (lost: mdns.LocalServiceInfo) => {
+        if (browser === this.browser) this.services.delete(lost.serviceName);
+      });
+      browser.startSearchingMDNS();
+    } catch {
+      this.stopBrowsing();
+    }
+  }
+
+  private async resolveService(query: mdns.LocalServiceInfo): Promise<void> {
+    const resolved = await mdns.resolveLocalService(this.context, query);
+    if (this.services.get(query.serviceName) === query) this.services.set(query.serviceName, resolved);
+  }
+
+  private nearby(): NearbyDevice[] {
+    const devices: NearbyDevice[] = [];
+    this.services.forEach((service: mdns.LocalServiceInfo) => {
+      const ip = service.host?.address;
+      const port = service.port;
+      const text = service.serviceAttribute?.find((attr: mdns.ServiceAttribute) => attr.key === 'name')?.value;
+      if (!ip || ip === this.ip || !privateIp(ip) || !port || !text || text.length > 96) return;
+      devices.push({ name: buffer.from(new Uint8Array(text)).toString('utf8'), ip, port });
+    });
+    return devices;
+  }
+
+  private stopBrowsing(): void {
+    const browser = this.browser;
+    this.browser = undefined;
+    this.services.clear();
+    if (browser) {
+      try { browser.stopSearchingMDNS(); } catch {}
+      try { browser.off('serviceFound'); } catch {}
+      try { browser.off('serviceLost'); } catch {}
+    }
+  }
+
+  private async start(ip: string, code: string, name: string): Promise<LocalAddress> {
     const epoch = this.epoch;
     if (!(await this.adapters()).some((a: Adapter) => a.ip === ip) ||
       this.ip || this.server || epoch !== this.epoch) throw new Error('network');
@@ -171,6 +247,7 @@ export class Lan {
     const port = await this.dispatch('start', this.context.cacheDir, ip, code);
     if (epoch !== this.epoch || !port) throw new Error('stopped');
     this.ip = ip;
+    if (!code) return { port, discovery: false, bonjour: false, direct: true };
     const udp = socket.constructUDPSocketInstance();
     try {
       await udp.bind({ address: '0.0.0.0', port: 45873 });
@@ -187,12 +264,19 @@ export class Lan {
       await udp.close().catch(() => {});
     }
     if (epoch !== this.epoch) throw new Error('stopped');
-    const result: LocalAddress = { port, discovery: this.udp !== undefined, direct: true };
+    if (name) this.discover(name, port);
+    const result: LocalAddress = { port, discovery: this.udp !== undefined, bonjour: !!this.browser, direct: true };
     return result;
   }
 
   private async stop(): Promise<boolean> {
     this.epoch++;
+    this.stopBrowsing();
+    const advertised = this.advertised;
+    this.advertised = undefined;
+    if (advertised) {
+      try { mdns.removeLocalService(this.context, advertised).catch(() => {}); } catch {}
+    }
     this.ip = '';
     this.sockets.forEach((_peer: socket.TCPSocket, id: string) => this.drop(id));
     const udp = this.udp;
@@ -277,7 +361,8 @@ export class Lan {
     const a = input as LanArgs;
     switch (a.op) {
       case 'interfaces': return this.adapters();
-      case 'start': return this.start(a.ip, a.data);
+      case 'start': return this.start(a.ip, a.data, a.name);
+      case 'nearby': return this.nearby();
       case 'grant': case 'revoke': return this.dispatch(a.op, a.id, a.ip, '', a.until);
       case 'stop': return this.stop();
       case 'trust': case 'forget': case 'key': return this.secret(a);

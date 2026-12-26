@@ -5,6 +5,7 @@ import { History, Clipboard, Download, Radio, Send } from "@lucide/vue";
 import FeaturePanel from "./FeaturePanel.vue";
 import { invoke } from "./diagnostics";
 import { lanFileSize } from "./lanFileSize";
+import { copyLanText } from "./lanClipboard";
 import LanSharing from "./LanSharing.vue";
 import LanNavigation from "./LanNavigation.vue";
 import { onMounted, onUnmounted, ref, watch } from "vue";
@@ -60,13 +61,19 @@ function downloadRecord(record: TransferRecord) {
 async function copy() {
   if (!invitation.value) return;
   try {
-    await navigator.clipboard.writeText(invitation.value);
+    await copyLanText(invitation.value);
     message.value = "已复制接收链接。";
   } catch {
     inviteInput.value?.focus();
     inviteInput.value?.select();
     message.value = "链接已选中，可用系统菜单复制。";
   }
+}
+
+async function scanRoom() {
+  const code = await invoke<string | true>("lan_scan_pair");
+  if (typeof code === "string" && code.startsWith("autobackup://pair/"))
+    throw "这是设备配对码。请先开启共享，再到「设备配对」中扫码连接。";
 }
 
 watch(() => props.visible, visible => {
@@ -112,7 +119,7 @@ onUnmounted(() => clearInterval(timer));
       <FeaturePanel data-lan-section="发送文件" name="lan-send" :label="harmony ? '浏览器互传' : '发送文件'" :icon="Send">
         <p>{{ harmony ? "粘贴另一台设备的浏览器互传链接，可收发文字与文件。也可以使用临时接收链接发送文件。" : "粘贴接收设备的链接，在浏览器选择要发送的文件。" }}</p>
         <button v-if="harmony" class="primary-action" type="button" :disabled="busy"
-          @click="action(async () => { await invoke('lan_scan_pair'); })">扫描浏览器互传二维码</button>
+          @click="action(scanRoom)">扫描浏览器互传二维码</button>
         <form @submit.prevent="action(async () => { await invoke('lan_send', { link: receiverLink }); })">
           <label for="receiver-link">接收设备的链接</label>
           <input id="receiver-link" v-model="receiverLink" type="url" required placeholder="http://192.168.1.10:…" />

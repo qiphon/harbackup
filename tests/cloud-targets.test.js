@@ -75,3 +75,17 @@ it("uses the app folder for another Baidu account and clears the previous passwo
     expect(view.text()).toContain("已保存");
   } finally { delete navigator.clipboard; view.unmount(); }
 });
+
+it("restores the checked state when a target cannot be paused", async () => {
+  const entry = { id:"a", label:"NAS", enabled:true, directory:"/photos", provider:"webdav" };
+  invoke.mockResolvedValueOnce({items:[entry]}).mockRejectedValueOnce("storage failed");
+  const view = mount(CloudTargets,{props:{folder:"AutoBackup"}});
+  await flushPromises();
+  const toggle = view.get("input[type=checkbox]");
+  await toggle.setValue(false);
+  await flushPromises();
+  expect(toggle.element.checked).toBe(true);
+  expect(view.text()).toContain("操作失败");
+  expect(view.text()).toContain("已启用");
+  view.unmount();
+});

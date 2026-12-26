@@ -29,7 +29,7 @@ export function createUploader(native, json, getAccount, revision) {
     }
     await guard?.()
     current()
-    const {size,hashes} = prepared ?? await native('hash',source)
+    const {size,hashes,contentMd5} = prepared ?? await native('hash',source)
     const parts = path.match(prefix)
     const logical = parts ? parts[1] + parts[3] : path
     const id = source.text === undefined ? await checkpointKey(token,logical,size,hashes) : ''
@@ -54,9 +54,27 @@ export function createUploader(native, json, getAccount, revision) {
       }
       const verify = async result => {
         if ((result.path != null && result.path !== path) ||
+            (result.fs_id != null && !/^[1-9]\d*$/.test(String(result.fs_id))) ||
             (result.size != null && Number(result.size) !== size)) throw '网盘文件校验失败'
         await save('')
         return path
+      }
+      // A dropped create response can leave a completed file at the target.
+      // Never re-send or acknowledge an unverified file at that path.
+      if (prior?.finalizing) {
+        const dir = path.slice(0,path.lastIndexOf('/'))
+        for (let start=0; ; start+=100) {
+          const {list} = await send(fileApi,{method:'list',dir,start,limit:100})
+          if (!Array.isArray(list)) throw '无法核对网盘目录，请重试。'
+          const entry = list.find(item => item.path === path)
+          if (entry) {
+            if (entry.isdir !== 0 || !/^[1-9]\d*$/.test(String(entry.fs_id)) ||
+                entry.size !== size || !/^[\da-f]{32}$/i.test(contentMd5) ||
+                typeof entry.md5 !== 'string' || entry.md5.toLowerCase() !== contentMd5.toLowerCase()) throw '无法核验网盘已有文件，请检查备份目录。'
+            return await verify(entry)
+          }
+          if (list.length < 100) break
+        }
       }
       let pre
       try { pre = await prepare(prior ? {uploadid:prior.uploadid} : {}) }
@@ -65,12 +83,13 @@ export function createUploader(native, json, getAccount, revision) {
         await save('')
         pre = await prepare()
       }
-      if (pre.return_type === 2 && !pre.uploadid) return verify(pre)
+      if (pre.return_type === 2 && !pre.uploadid) return await verify(pre)
       const {block_list:needed,uploadid} = pre
       if (!uploadid || typeof uploadid !== 'string' || !Array.isArray(needed) ||
           new Set(needed).size !== needed.length ||
           needed.some(i => !Number.isInteger(i) || i < 0 || i >= hashes.length)) throw '预上传失败'
-      await save(JSON.stringify({uploadid,uuid:prior?.uuid ?? parts?.[2]}))
+      const checkpoint = {uploadid,uuid:prior?.uuid ?? parts?.[2]}
+      await save(JSON.stringify(checkpoint))
 
       const length = i => Math.min(4194304,size-i*4194304)
       let sent = size-needed.reduce((sum,i)=>sum+length(i),0)
@@ -89,7 +108,8 @@ export function createUploader(native, json, getAccount, revision) {
         const failed = results.find(r => r.status === 'rejected')
         if (failed) throw failed.reason
       }
-      return verify(await send(fileApi,{method:'create'},form({...fields,uploadid})))
+      await save(JSON.stringify({...checkpoint,finalizing:true}))
+      return await verify(await send(fileApi,{method:'create'},form({...fields,uploadid})))
     } finally {
       pending.delete(id)
     }

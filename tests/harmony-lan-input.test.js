@@ -9,6 +9,7 @@ const link = 'http://192.168.1.2:45873/' + 'f'.repeat(32)
 const probe = { link, challenge: '', packet: null }
 const packet = { x: 0, y: 0, buttons: 0, wheel: 0, horizontal: 0 }
 const stroke = { key: '家', primary: false, ctrl: false, alt: false, shift: false, physical: false }
+const gesture = { kind: 'zoom', phase: 'change', delta: 0.25 }
 
 function setup() {
   const peer = { link, key: new Uint8Array(32).fill(19) }
@@ -20,12 +21,15 @@ function setup() {
 it.each([
   ['typing', { typing: true, keyboard: true }, { ...packet, stroke }],
   ['keyboard', { typing: false, keyboard: true }, { ...packet, x: 65535, y: 490, stroke }],
+  ['keyboard', { keyboard: true }, { ...packet, gesture, gesture_keys: true }],
+  ['pointer', {}, { ...packet, gesture }],
+  ['pointer', {}, { ...packet, horizontal: -3, wheel: 2, buttons: 4 }],
   ['pointer', {}, { ...packet, buttons: 1, wheel: -3 }]
 ])('matches the paired desktop %s wire format and rotates challenges exactly once', async (channel, flags, data) => {
   const { send, peer, request } = setup()
   const challenge = await send({ ...probe, ...flags })
   expect(challenge).toBe(first)
-  const args = { link, ...flags, packet: data, challenge }
+  const args = { link, ...flags, packet: data.gesture ? { ...data, gesture_keys: channel === 'pointer' } : data, challenge }
   expect(await send(args)).toBe(next)
   expect(request.mock.calls[0].slice(0, 4)).toEqual([
     link + '/' + channel, 'POST', new Uint8Array(), channel === 'typing' ? 450 : 2000
@@ -39,6 +43,19 @@ it.each([
   expect(JSON.parse(plain.toString())).toEqual([first, data])
   await expect(send(args)).rejects.toBeTruthy()
   expect(request).toHaveBeenCalledTimes(2)
+})
+
+it('rejects gestures outside the zoom protocol or without pointer permission', async () => {
+  for(const change of [{kind:'back'},{phase:'invalid'},{delta:Infinity},{delta:1.1},{phase:'begin'}]){
+    const {send,request}=setup()
+    const challenge=await send(probe)
+    await expect(send({link,challenge,packet:{...packet,gesture:{...gesture,...change}}})).rejects.toBeTruthy()
+    expect(request).toHaveBeenCalledOnce()
+  }
+  const typing=setup(),flags={keyboard:true,typing:true}
+  const challenge=await typing.send({...probe,...flags})
+  await expect(typing.send({link,challenge,...flags,packet:{...packet,gesture,stroke}})).rejects.toBeTruthy()
+  expect(typing.request).toHaveBeenCalledOnce()
 })
 
 it('does not let a pointer-only grant authorize a keystroke, switch channels or address another device', async () => {

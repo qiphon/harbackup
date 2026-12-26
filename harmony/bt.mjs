@@ -118,7 +118,10 @@ export function createDownloads(native, storage) {
   return async a=>{
     tasks??=JSON.parse(storage.getItem(key)||'[]').map(row=>({...row,state:row.finished?'complete':'paused'}))
     if (a.action==='add') {
-      const folder=a.folder?part(a.folder):''
+      let folder=''
+      try { if (a.folder) folder=part(a.folder) }
+      catch { throw '请输入单层子目录名称。' }
+      if ([a.magnet,a.seedId,a.bytes].filter(Boolean).length!==1) throw '请输入磁力链接或选择一个种子文件。'
       if (tasks.length>=100 || running.size>=3) throw '下载任务已满，请暂停或移除其他任务'
       const data=a.seedId ? await read(a.seedId,'browser') :
         a.magnet ? new TextEncoder().encode(a.magnet) : Uint8Array.from(a.bytes||[])
@@ -153,6 +156,6 @@ export function createDownloads(native, storage) {
       } else throw '该操作不可用'
       save()
     }
-    return tasks.map(({id,name,done,total,finished,state,mobile,detail})=>({id,name,done,total,finished,state,mobile,detail}))
+    return tasks.map(({id,name,done,total,finished,state,mobile,detail})=>({id,name,done,total,finished,state,mobile,detail})).reverse()
   }
 }

@@ -7,6 +7,19 @@ import { invoke } from "../src/diagnostics";
 vi.mock("../src/diagnostics",()=>({invoke:vi.fn()}));
 const known = [{name:"Mac",ip:"192.168.1.5"}];
 afterEach(()=>invoke.mockReset());
+it("扫码已打开互传网页时不再解析为配对码或显示失败",async()=>{
+  const state={enabled:true,scanner:true,devices:[],connections:[],clipboard:null}
+  invoke.mockImplementation(async cmd=>cmd==="lan_scan_pair"?true:state)
+  const view=mount(LanSharing)
+  try {
+    await flushPromises()
+    await view.findAll("button").find(b=>b.text()==="扫码连接").trigger("click")
+    await flushPromises()
+    expect(invoke).toHaveBeenCalledWith("lan_scan_pair")
+    expect(view.find('[role="alert"]').exists()).toBe(false)
+    expect(view.find("#pair-code").exists()).toBe(false)
+  } finally {view.unmount()}
+})
 it("finds a changed port, requires pairing and forgets only the history record", async()=>{
   const snapshot={enabled:true,known,devices:[{...known[0],port:51234}],connections:[],clipboard:null};
   invoke.mockResolvedValueOnce(snapshot).mockResolvedValueOnce(undefined).mockResolvedValueOnce({...snapshot,known:[]});

@@ -49,6 +49,9 @@ it('imports Android bookmarks and expiry with consent, leaves albums off and omi
   vi.stubGlobal('confirm',vi.fn().mockReturnValueOnce(false).mockReturnValue(true))
   const args={password,action:'import'}
   expect(await invoke('local_profile',args)).toEqual({done:false})
+  const [prompt]=globalThis.confirm.mock.calls[0]
+  for(const text of ['照片','包含登录信息','测试设备','图片','2 条书签','自动备份将暂停']) expect(prompt).toContain(text)
+  expect(prompt).not.toContain('demo-')
   expect(map.has('login')).toBe(false)
   expect(map.has('lan.name')).toBe(false)
   expect(await invoke('local_profile',args)).toMatchObject({done:true,hasLogin:true,mode:'off',scopes:['images']})

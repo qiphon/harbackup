@@ -189,6 +189,7 @@ function refreshHomeBookmarks() {
   loadBookmarks();
 }
 onMounted(() => {
+  window.addEventListener("harmony-bookmarks-changed", refreshHomeBookmarks);
   window.addEventListener("bookmarks-restored", reloadPreferences);
   window.addEventListener("homepage-changed", loadHomepage);
   loadBookmarks();
@@ -197,7 +198,15 @@ onMounted(() => {
   void refresh();
   timer = setInterval(() => { if (!polling && !document.hidden) void refresh(); }, 1000);
 });
-onUnmounted(() => { refreshVersion++; window.removeEventListener("bookmarks-restored", reloadPreferences); window.removeEventListener("homepage-changed", loadHomepage); clearInterval(timer); window.removeEventListener("focus", loadBookmarks); window.removeEventListener("bookmarks-restored", loadBookmarks); });
+onUnmounted(() => {
+  refreshVersion++;
+  clearInterval(timer);
+  window.removeEventListener("harmony-bookmarks-changed", refreshHomeBookmarks);
+  window.removeEventListener("bookmarks-restored", reloadPreferences);
+  window.removeEventListener("homepage-changed", loadHomepage);
+  window.removeEventListener("focus", loadBookmarks);
+  window.removeEventListener("bookmarks-restored", loadBookmarks);
+});
 
 async function openFolder() {
   error.value = "";

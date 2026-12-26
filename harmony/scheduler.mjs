@@ -3,10 +3,12 @@ import { writeLog } from './log.mjs'
 const mobileKey = 'backup.allowMobile'
 const folderKey = 'backup.schedule.v1'
 const hour = 3600000
+const minute = 60000
 
 export function createScheduler(native, storage, invoke, sync) {
-  let version = 0, next = 0, running = false, restored = false
+  let version = 0, next = 0, retries = 0, running = false, restored = false
   let schedule = {mode:'off',message:'请选择要定时备份的文件夹或相册项目。'}
+  let missingGrant
   let mutations = Promise.resolve()
   const enabled = () => !!(schedule.treeName || schedule.mediaCount)
   const allowMobile = () => storage.getItem(mobileKey) === 'true'
@@ -24,9 +26,14 @@ export function createScheduler(native, storage, invoke, sync) {
       storage.setItem(folderKey,id || mediaId ? JSON.stringify({id,mediaId,folder,lastCheck,lastUpload}) : '')
     } catch { /* Native grant is still valid until explicitly revoked. */ }
   }
-  function stop() {
+  function resetTimer() {
     version++
+    next = retries = 0
+  }
+  function stop() {
+    resetTimer()
     restored = true
+    missingGrant = undefined
     schedule = {mode:'off',message:'已停止自动备份。'}
     remember()
     void mutate('forgetFolder')
@@ -39,20 +46,37 @@ export function createScheduler(native, storage, invoke, sync) {
       const saved = JSON.parse(storage.getItem(folderKey) || 'null')
       if (!saved?.id && !saved?.mediaId) return
       if (saved.folder !== folder) return stop()
-      const treeName = saved.id ? await mutate('restoreFolder',{id:saved.id}) : undefined
-      const mediaCount = saved.mediaId ? Number(await mutate('restoreMedia',{id:saved.mediaId})) : 0
+      // A revoked grant must not cancel the other, independently selected source.
+      const treeName = saved.id ? await mutate('restoreFolder',{id:saved.id}).catch(()=>undefined) : undefined
       if (version !== before) return
-      if ((saved.id && !treeName) || (saved.mediaId && !(mediaCount > 0))) throw 'grant'
-      schedule = {...saved,mode:'off',treeName,mediaCount,message:'已恢复授权，等待下次检查'}
-      next = Math.min(Date.now()+hour,(saved.lastCheck || 0)+hour)
+      const mediaCount = saved.mediaId ? Number(await mutate('restoreMedia',{id:saved.mediaId}).catch(()=>0)) : 0
+      if (version !== before) return
+      if (!treeName && !(mediaCount > 0)) throw 'grant'
+      const {lastCheck,lastUpload} = saved
+      schedule = {folder,lastCheck,lastUpload,mode:'off',message:'已恢复授权，等待下次检查'}
+      if (treeName) Object.assign(schedule,{treeName,id:saved.id})
+      else if (saved.id) {
+        missingGrant = 'pickFolder'
+        schedule.warning = '文件夹授权已失效，请重新选择文件夹。'
+        void mutate('forgetFolder')
+      }
+      if (mediaCount > 0) Object.assign(schedule,{mediaCount,mediaId:saved.mediaId})
+      else if (saved.mediaId) {
+        missingGrant = 'pickMedia'
+        schedule.warning = '相册授权已失效，请重新选择相册项目。'
+        void mutate('forgetMedia')
+      }
+      if (schedule.warning) remember()
+      next = Math.min(Date.now()+hour,(lastCheck || 0)+hour)
     } catch {
       if (version === before) {
         stop()
         schedule.message = '备份授权已失效，请重新选择。'
+        schedule.warning = schedule.message
       }
     }
   }
-  async function configure({mode,folder}) {
+  async function configure({mode,folder,defer}) {
     if (mode === 'off') {
       stop()
       await mutations
@@ -60,95 +84,126 @@ export function createScheduler(native, storage, invoke, sync) {
     if (enabled() && schedule.folder !== folder) stop()
     if (mode === 'allowMobile' || mode === 'wifiOnly') {
       storage.setItem(mobileKey,String(mode === 'allowMobile'))
-      next = 0
+      resetTimer()
+    } else if (mode === 'check' && enabled() && !running) {
+      next = retries = 0
     } else if (mode === 'pickFolder' || mode === 'pickMedia') {
       const before = version
       const media = mode === 'pickMedia'
       const grant = await mutate(media ? 'autoMedia' : 'autoFolder')
       const label = typeof grant === 'string' ? grant : grant?.name
       if (label && before === version) {
-        version++
+        resetTimer()
         const update = media ? {mediaCount:Number(label),mediaId:grant.id} : {treeName:label,id:grant.id}
         schedule = {...schedule,...update,folder,lastCheck:undefined,message:'等待首次检查'}
+        if (!missingGrant || mode === missingGrant) {
+          missingGrant = undefined
+          delete schedule.warning
+        }
         remember()
-        next = 0
       }
     } else if (mode === 'removeFolder' || mode === 'removeMedia') {
-      version++
+      resetTimer()
       const media = mode === 'removeMedia'
       const update = media ? {mediaCount:0,mediaId:undefined} : {treeName:undefined,id:undefined}
       schedule = {...schedule,...update,message:media?'已移除相册选择。':'已移除文件夹。'}
       remember()
       await mutate(media ? 'forgetMedia' : 'forgetFolder')
-      next = 0
-    } else if (mode && mode !== 'off') throw '请通过系统选择器指定备份范围'
+    } else if (mode && mode !== 'off' && mode !== 'check') throw '请通过系统选择器指定备份范围'
     if (enabled() && !running && Date.now() >= next && !globalThis.document?.hidden) {
-      running = true
-      const current = version
-      let background = false
-      const guard = async () => {
-        if (current !== version) throw 'paused'
-        if (globalThis.document?.hidden && (!background || !await native('backupActive'))) throw 'paused'
-        if (!allowMobile() && !await native('wifi').catch(()=>false)) throw 'wifi'
-        if (current !== version) throw 'paused'
-      }
-      let uploaded = 0, skipped = 0, failed = 0
-      try {
+      const scan = run(folder)
+      // ArkWeb must remain responsive to the user changing sources or network
+      // policy while a long scan is in progress. Status calls never start a second scan.
+      if (!defer) await scan
+    }
+    const {id,mediaId,...status} = schedule
+    return {...status,running,allowMobile:allowMobile()}
+  }
+  async function run(folder) {
+    running = true
+    schedule.message = '正在检查本地文件…'
+    const current = version
+    let background = false
+    const guard = async () => {
+      if (current !== version) throw 'paused'
+      if (globalThis.document?.hidden && (!background || !await native('backupActive'))) throw 'paused'
+      if (!allowMobile() && !await native('wifi').catch(()=>false)) throw 'wifi'
+      if (current !== version) throw 'paused'
+    }
+    let uploaded = 0, skipped = 0, failed = 0
+    try {
+      await guard()
+      const items = await native('scanFolder',{includeMedia:!!schedule.mediaCount,includeFolder:!!schedule.treeName})
+      await guard()
+      if (items.length) {
+        background = await native('backupBegin').catch(()=>false) === true
         await guard()
-        const items = await native('scanFolder',{includeMedia:!!schedule.mediaCount,includeFolder:!!schedule.treeName})
-        await guard()
-        if (items.length) {
-          background = await native('backupBegin').catch(()=>false) === true
+        schedule.message = '正在检查其他云盘目标…'
+        const extra = await sync?.(items, guard)
+        if (extra) {
           await guard()
-          const extra = await sync?.(items, guard)
-          if (extra) {
-            await guard()
-            uploaded += extra.uploaded
-            skipped += extra.skipped
-            failed += extra.failed
-            if (extra.uploaded) schedule.lastUpload = Date.now()
-          }
+          uploaded += extra.uploaded
+          skipped += extra.skipped
+          failed += extra.failed
+          if (extra.uploaded) schedule.lastUpload = Date.now()
         }
-        const versions = new Set()
-        for (let offset = 0; items.length; offset += 100) {
-          await guard()
+      }
+      const versions = new Set()
+      let listed = true
+      for (let offset = 0; items.length; offset += 100) {
+        await guard()
+        schedule.message = '正在核对主盘备份版本…'
+        try {
           const page = await invoke('list_file_backups',{folder,offset})
           for (const key of page.versions || []) versions.add(key)
           if (!page.has_more) break
-        }
-        for (const {name,index} of items) {
+        } catch {
           await guard()
-          try {
-            const result = await invoke('upload_backup_file',{folder,index,name,versions},guard)
-            if (current !== version) break
-            if (result === null) { skipped++; continue }
-            uploaded++
-            schedule.lastUpload = Date.now()
-          } catch (error) {
-            if (error === 'wifi' || error === 'paused') throw error
-            failed++
-          }
+          listed = false
+          failed++
+          break
         }
-        if (current === version) {
-          schedule.lastCheck = Date.now()
-          schedule.message = '上次自动备份 · 上传 '+uploaded+' · 跳过 '+skipped+' · 失败 '+failed
-          next = Date.now()+hour
-          remember()
-        }
-      } catch (error) {
-        if (current === version) {
-          schedule.message = error === 'wifi' ? '等待 Wi-Fi 连接' : error === 'paused' ?
-            '回到前台后继续检查' : '自动备份中断，请检查网络、授权及文件夹访问权限'
-          next = error === 'paused' ? 0 : Date.now()+60000
-          writeLog(storage,{event:'album_worker',state:error === 'wifi' || error === 'paused' ? 'paused' : 'error'})
-        }
-      } finally {
-        if (background) await native('backupEnd').catch(()=>{})
-        running = false
       }
+      for (const {name,index} of listed ? items : []) {
+        await guard()
+        schedule.message = '正在备份主盘 · 已处理 '+(uploaded+skipped+failed)+' 项'
+        try {
+          const result = await invoke('upload_backup_file',{folder,index,name,versions},guard)
+          if (current !== version) break
+          if (result === null) { skipped++; continue }
+          uploaded++
+          schedule.lastUpload = Date.now()
+        } catch (error) {
+          if (error === 'wifi' || error === 'paused') throw error
+          failed++
+        }
+      }
+      if (current === version) {
+        schedule.lastCheck = Date.now()
+        schedule.message = '上次自动备份 · 上传 '+uploaded+' · 跳过 '+skipped+' · 失败 '+failed
+        if (!listed) schedule.message += ' · 无法核对主盘，请检查网络及授权'
+        // Like AlbumWorker, retry partial failures twice before the next hourly scan.
+        if (failed && retries < 2) {
+          next = Date.now() + minute * 2 ** retries++
+          schedule.message += ' · 稍后重试'
+        } else {
+          next = Date.now()+hour
+          retries = 0
+        }
+        remember()
+      }
+    } catch (error) {
+      if (current === version) {
+        schedule.message = error === 'wifi' ? '等待 Wi-Fi 连接' : error === 'paused' ?
+          '回到前台后继续检查' : '自动备份中断，请检查网络、授权及文件夹访问权限'
+        next = error === 'paused' ? 0 : Date.now()+minute
+        remember()
+        writeLog(storage,{event:'album_worker',state:error === 'wifi' || error === 'paused' ? 'paused' : 'error'})
+      }
+    } finally {
+      if (background) await native('backupEnd').catch(()=>{})
+      running = false
     }
-    const {id,mediaId,...status} = schedule
-    return {...status,allowMobile:allowMobile()}
   }
   return {configure,stop}
 }

@@ -23,6 +23,15 @@ function mimeType(name: string): string {
     case 'ogv': return 'video/ogg';
     case 'mkv': return 'video/x-matroska';
     case '3gp': return 'video/3gpp';
+    case 'mp3': return 'audio/mpeg';
+    case 'm4a': return 'audio/mp4';
+    case 'aac': return 'audio/aac';
+    case 'wav': return 'audio/wav';
+    case 'flac': return 'audio/flac';
+    case 'ogg':
+    case 'oga':
+    case 'opus': return 'audio/ogg';
+    case 'weba': return 'audio/webm';
     default: return '';
   }
 }

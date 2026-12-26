@@ -2,11 +2,23 @@ import { webview } from '@kit.ArkWeb';
 import { common } from '@kit.AbilityKit';
 import { picker, fileIo as fs } from '@kit.CoreFileKit';
 import { util } from '@kit.ArkTS';
+import { archiveLink, ArchiveDownload } from './ActionArchive';
 
 const MAX_HISTORY = 48;
 const MAX_RETRIES = 8;
 const MAX_CACHE = 512 * 1024 * 1024;
 const RETRY_TTL = 24 * 60 * 60 * 1000;
+
+interface Activity {
+  badge: string;
+  detail: string;
+}
+
+function readable(bytes: number): string {
+  if (bytes < 1024) return bytes + ' B';
+  if (bytes < 1048576) return (bytes / 1024).toFixed(1) + ' KiB';
+  return (bytes / 1048576).toFixed(1) + ' MiB';
+}
 
 class Progress {
   id: string = '';
@@ -21,12 +33,13 @@ class Job {
   progress: Progress = new Progress();
   path: string;
   item?: webview.WebDownloadItem;
+  archive?: ArchiveDownload;
   complete: boolean = false;
   deferred: number = 0;
-  constructor(item: webview.WebDownloadItem, root: string) {
+  constructor(item: webview.WebDownloadItem | undefined, root: string) {
     this.item = item;
-    this.progress.id = item.getGuid();
-    this.progress.name = item.getSuggestedFileName().replace(/[\\/]/g, '_').slice(0, 180) || 'download';
+    this.progress.id = item?.getGuid() ?? util.generateRandomUUID();
+    this.progress.name = item?.getSuggestedFileName().replace(/[\\/]/g, '_').slice(0, 180) || 'download';
     this.path = root + '/web-' + util.generateRandomUUID();
   }
 }
@@ -72,6 +85,33 @@ export class Downloads {
       job.item = undefined;
       this.enqueue(job);
     });
+  }
+
+  archive(page: string, address: string): boolean {
+    const file = archiveLink(page, address);
+    if (!file) return false;
+    const job = new Job(undefined, this.context.cacheDir);
+    const active = Array.from(this.jobs.values()).filter((entry: Job) => entry.archive !== undefined);
+    if (active.length >= 2) throw new Error('busy');
+    job.progress.name = file.name;
+    const transfer = new ArchiveDownload();
+    job.archive = transfer;
+    this.jobs.set(job.progress.id, job);
+    transfer.receive(file, job.path, (count: number, total: number | null) => {
+      job.progress.received = count;
+      job.progress.total = total;
+    }).then(() => {
+      job.archive = undefined;
+      job.complete = true;
+      this.enqueue(job);
+    }).catch(() => {
+      job.archive = undefined;
+      job.progress.status = 'expired';
+      job.progress.detail = 'Actions ZIP 下载已中断或校验未通过，请在原网页重试。';
+      fs.unlink(job.path).catch(() => {});
+      this.trim();
+    });
+    return true;
   }
 
   // Retry IDs are process-local. Only remove files named by this component.
@@ -136,6 +176,21 @@ export class Downloads {
       job.progress.received <= 4194304;
   }
 
+  activity(): Activity {
+    const active: Progress[] = [];
+    this.jobs.forEach((job: Job) => {
+      if (job.progress.status === 'downloading' || job.progress.status === 'saving') active.push(job.progress);
+    });
+    if (!active.length) return { badge: '', detail: '' };
+    const item = active[active.length - 1];
+    const total = item.total;
+    const badge = item.status === 'saving' ? '保存' :
+      total ? Math.min(100, Math.floor(item.received * 100 / total)) + '%' : '下载';
+    const detail = (active.length > 1 ? active.length + ' 项进行中 · ' : '') +
+      item.name + ' · ' + readable(item.received) + (total ? ' / ' + readable(total) : '');
+    return { badge, detail };
+  }
+
   list(): Progress[] {
     this.trim();
     const records: Progress[] = [];
@@ -145,6 +200,10 @@ export class Downloads {
 
   cancel(id: string): boolean {
     const job = this.jobs.get(id);
+    if (job?.archive) {
+      job.archive.cancel();
+      return true;
+    }
     if (!job || !job.item || job.progress.status !== 'downloading') throw new Error('inactive');
     job.item.cancel();
     job.progress.status = 'cancelled';
@@ -163,7 +222,10 @@ export class Downloads {
     } else {
       if (!job.item) throw new Error('inactive');
       job.progress.status = 'downloading';
-      try { webview.WebDownloadManager.resumeDownload(job.item); }
+      try {
+        webview.WebDownloadManager.setDownloadDelegate(this.delegate);
+        webview.WebDownloadManager.resumeDownload(job.item);
+      }
       catch {
         job.progress.status = 'failed';
         job.progress.detail = '网页会话已失效，请回到原网页重新下载。';

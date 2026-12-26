@@ -48,8 +48,10 @@ export function targetSettings(request) {
 // An account rejection or an unavailable service affects the entire target.
 // Keep response bodies, signed upload URLs and credentials out of the message.
 export class TargetFailure extends Error {}
+export class BearerRejected extends TargetFailure {}
 
-function checkStatus(status) {
+function checkStatus(status, bearer) {
+  if (status === 401 && bearer) throw new BearerRejected('访问被拒绝，请检查权限或重新授权')
   if (status === 401 || status === 403) throw new TargetFailure('访问被拒绝，请检查权限或重新授权')
   if (status === 429) throw new TargetFailure('请求过于频繁，下次扫描重试')
   if (status === 0 || status === 408 || status >= 500) throw new TargetFailure('服务暂不可用，下次扫描重试')
@@ -60,7 +62,7 @@ async function post(native, url, fields, bearer) {
     ? { operation: 'session', url, body: JSON.stringify(fields), authorization: 'Bearer ' + bearer }
     : { operation: 'oauth', url, body: form(fields) }
   const reply = await native('cloudRequest', args)
-  checkStatus(reply.status)
+  checkStatus(reply.status, bearer)
   if (reply.status !== 200) throw Error('rejected')
   const data = JSON.parse(reply.body)
   if (data.error || data.error_code) throw Error('authorization required')
@@ -129,7 +131,7 @@ export async function transfer(native, upload, target, file, name, guard) {
   async function put(url, options) {
     await guard()
     const result = await native('cloudRequest', { operation: 'put', ...file, url, ...options })
-    checkStatus(result.status)
+    checkStatus(result.status, options.authorization?.startsWith('Bearer '))
     const accepted = options.startByte !== undefined
       ? (options.startByte + fragment < file.size ? [202] : [200, 201])
       : [200, 201, 204]

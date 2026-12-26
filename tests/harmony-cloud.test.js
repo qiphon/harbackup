@@ -245,3 +245,35 @@ it('checks network and revocation before each fragment and refuses insecure sess
   })).rejects.toBe('wifi')
   expect(native).toHaveBeenCalledTimes(3)
 })
+
+it('renews OneDrive once when Graph rejects a still-current token and rotates the stored token', async()=>{
+  const {manage,sync,replies,sent,restart,file}=setup()
+  const provider='onedrive',user='client'
+  replies.push(json(grant),json(token))
+  const {code}=await manage({action:'start',provider,user})
+  await manage({action:'finish',provider,user,code,label:'disk',directory:'/'})
+  replies.push({status:401},json({...token,access_token:'access-2',refresh_token:'refresh-2'}),{status:201})
+  expect(await sync(source,guard)).toMatchObject({uploaded:1,failed:0})
+  expect(sent[2].authorization).toBe('Bearer access-1')
+  expect(new URLSearchParams(sent[3].body).get('refresh_token')).toBe('refresh-1')
+  expect(sent[4].authorization).toBe('Bearer access-2')
+  expect(sent[4].url).toBe(sent[2].url)
+  file.version='b'.repeat(64)
+  replies.push({status:401},json(token),{status:401})
+  expect(await restart().sync(source,guard)).toMatchObject({uploaded:0,failed:1})
+  expect(new URLSearchParams(sent[6].body).get('refresh_token')).toBe('refresh-2')
+  expect(sent).toHaveLength(8)
+})
+
+it('does not send account credentials to a failed pre-authorized OneDrive fragment',async()=>{
+  const {manage,sync,replies,sent,file}=setup()
+  const provider='onedrive',user='client'
+  replies.push(json(grant),json(token))
+  const {code}=await manage({action:'start',provider,user})
+  await manage({action:'finish',provider,user,code,label:'disk',directory:'/'})
+  file.size=12*1024*1024
+  replies.push(json({uploadUrl:'https://example.1drv.com/upload'}),{status:401})
+  expect(await sync(source,guard)).toMatchObject({uploaded:0,failed:1})
+  expect(sent).toHaveLength(4)
+  expect(sent.at(-1)).not.toHaveProperty('authorization')
+})

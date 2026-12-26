@@ -1,4 +1,6 @@
 import { createCommands } from './commands.mjs'
+import { browserTools } from './browser.mjs'
+globalThis.harmonyBrowserTools = browserTools
 const waiting = new Map()
 let serial = 0
 globalThis.completeNative = (id, ok, value) => {

@@ -25,6 +25,8 @@ let generation = 0;
 let challenge = "";
 let sending = false;
 let heartbeat: ReturnType<typeof setInterval> | undefined;
+let zoomIdle: ReturnType<typeof setTimeout> | undefined;
+let wheel = 0, horizontal = 0;
 
 const { keyboard, reset, strokes, forwardKey, insertText, composed, inputFallback } =
   useSharedInput(selected, ref("harmonyos"), stop, () => {
@@ -32,7 +34,9 @@ const { keyboard, reset, strokes, forwardKey, insertText, composed, inputFallbac
     if (stroke && field.value && document.activeElement === field.value) enqueue({ stroke });
   });
 
-type Packet = { x: number; y: number; buttons: number; wheel: number; stroke?: typeof strokes[number] };
+type Zoom = { kind: "zoom"; phase: "begin" | "change" | "end"; delta: number };
+type Packet = { x: number; y: number; buttons: number; wheel: number; horizontal: number;
+  gesture?: Zoom; stroke?: typeof strokes[number] };
 const pending: Packet[] = [];
 function stop(reason = "") {
   if (mode.value) {
@@ -41,6 +45,9 @@ function stop(reason = "") {
   }
   generation++;
   clearInterval(heartbeat);
+  clearTimeout(zoomIdle);
+  zoomIdle = undefined;
+  wheel = horizontal = 0;
   pending.length = 0;
   sending = connected.value = dragging.value = false;
   reset();
@@ -94,13 +101,47 @@ async function pump() {
 function enqueue(fields: Partial<Packet> = {}) {
   if (!connected.value || !foreground()) return;
   if (pending.length >= 128) return stop("输入积压，已停止共享。");
-  const packet = { x: x.value, y: y.value, buttons: dragging.value ? 1 : 0, wheel: 0, ...fields };
-  // Merge only motion samples. Never lose a button transition or keystroke.
+  const packet = { x: x.value, y: y.value, buttons: dragging.value ? 1 : 0, wheel: 0, horizontal: 0, ...fields };
+  // Merge adjacent samples while awaiting a reply. Preserve button changes,
+  // keystrokes and both boundaries of each pinch.
   const last = pending[pending.length - 1];
-  if (last && !last.stroke && !last.wheel && !packet.wheel && !packet.stroke && last.buttons === packet.buttons) {
-    pending[pending.length - 1] = packet;
-  } else pending.push(packet);
+  if (last && !last.stroke && !packet.stroke && last.buttons === packet.buttons) {
+    if (last.gesture?.phase === "change" && packet.gesture?.phase === "change") {
+      last.gesture.delta = Math.max(-1, Math.min(1, last.gesture.delta + packet.gesture.delta));
+      return;
+    }
+    if (!last.gesture && !packet.gesture) {
+      packet.horizontal = Math.max(-8, Math.min(8, packet.horizontal + last.horizontal));
+      packet.wheel = Math.max(-8, Math.min(8, packet.wheel + last.wheel));
+      pending.pop();
+    }
+  }
+  pending.push(packet);
   void pump();
+}
+function scroll(event: WheelEvent) {
+  if (!connected.value || mode.value === "typing" || !foreground()) return;
+  // Trackpads can deliver pinches as Ctrl + pixel deltas, including on ArkWeb.
+  if (event.ctrlKey && event.deltaMode === 0 && event.deltaY) {
+    if (zoomIdle === undefined) enqueue({ gesture: { kind: "zoom", phase: "begin", delta: 0 } });
+    const delta = Math.max(-1, Math.min(1, -event.deltaY / 100));
+    enqueue({ gesture: { kind: "zoom", phase: "change", delta } });
+    clearTimeout(zoomIdle);
+    zoomIdle = setTimeout(() => {
+      zoomIdle = undefined;
+      enqueue({ gesture: { kind: "zoom", phase: "end", delta: 0 } });
+    }, 120);
+    return;
+  }
+  const lines = (n: number) => event.deltaMode === 0
+    ? Math.max(-1, Math.min(1, n / 40))
+    : Math.max(-8, Math.min(8, n * (event.deltaMode === 1 ? 1 : 8)));
+  horizontal += lines(event.deltaX);
+  wheel += lines(event.deltaY);
+  const dx = Math.trunc(horizontal), dy = Math.trunc(wheel);
+  horizontal -= dx;
+  wheel -= dy;
+  if (dx || dy) enqueue({ horizontal: dx || 0, wheel: dy || 0 });
 }
 const axis = (n: number) => Math.max(0, Math.min(65535, Math.round(n)));
 function position(event: PointerEvent) {
@@ -185,7 +226,7 @@ onBeforeUnmount(() => {
         </div>
         <template v-if="connected && mode !== 'typing'">
           <button type="button" class="pad" aria-label="触控板，按住滑动或按方向键移动光标"
-            @pointerdown.prevent="position" @pointermove.prevent="position" @contextmenu.prevent
+            @pointerdown.prevent="position" @pointermove.prevent="position" @contextmenu.prevent @wheel.stop.prevent="scroll"
             @keydown.left.prevent="nudge(-1,0)" @keydown.right.prevent="nudge(1,0)"
             @keydown.up.prevent="nudge(0,-1)" @keydown.down.prevent="nudge(0,1)">
             按住滑动，移动电脑光标
@@ -194,9 +235,12 @@ onBeforeUnmount(() => {
           <div class="actions">
             <button type="button" :disabled="dragging" @click="click(1)">左键</button>
             <button type="button" :disabled="dragging" @click="click(2)">右键</button>
+            <button type="button" :disabled="dragging" @click="click(4)">中键</button>
             <button type="button" :aria-pressed="dragging" @click="drag">{{ dragging ? '松开左键' : '按住拖动' }}</button>
             <button type="button" @click="enqueue({wheel:-3})">上滚</button>
             <button type="button" @click="enqueue({wheel:3})">下滚</button>
+            <button type="button" @click="enqueue({horizontal:-3})">左滚</button>
+            <button type="button" @click="enqueue({horizontal:3})">右滚</button>
           </div>
         </template>
         <template v-if="connected && mode !== 'pointer'">

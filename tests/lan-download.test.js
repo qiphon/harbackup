@@ -6,6 +6,25 @@ import { invoke } from "../src/diagnostics";
 vi.mock("../src/diagnostics", () => ({ invoke: vi.fn() }));
 vi.mock("../src/LanSharing.vue", () => ({ default: { template: "<div/>" } }));
 
+it("uses the native clipboard for a temporary link when browser clipboard access is unavailable", async () => {
+  const link="http://192.168.1.4:51112/"+"1".repeat(32);
+  invoke.mockImplementation(async cmd=>cmd==="lan_status"?link:[]);
+  vi.stubGlobal("__TAURI_INTERNALS__", {});
+  document.documentElement.classList.add("tv");
+  const view=mount(LanTransfer);
+  try {
+    await flushPromises();
+    await view.get(".link-row button").trigger("click");
+    await flushPromises();
+    expect(invoke).toHaveBeenCalledWith("copy_lan_text",{text:link});
+    expect(view.get('[role="status"]').text()).toContain("已复制接收链接");
+  } finally {
+    view.unmount();
+    vi.unstubAllGlobals();
+    document.documentElement.classList.remove("tv");
+  }
+});
+
 it("saves received files by ID, shows the location and allows retry", async () => {
   invoke.mockImplementation(async cmd => cmd === "lan_history"
     ? [{id:"abc", name:"资料.txt", bytes:3, received_at:1}] : null);

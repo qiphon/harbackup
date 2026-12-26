@@ -447,7 +447,9 @@ onUnmounted(() => {
             <button data-variant="primary" @click="connectDrive">前往设置连接百度网盘<ArrowUpRight :size="17" /></button>
           </div>
           <TransferCenter v-if="harmony" :key="status + '-' + profileRevision" :visible="!settingsOpen && page === 'backup'" />
-          <BackupPermissions />
+          <BackupPermissions v-if="harmony" picker-access :selection="backupView?.schedule"
+            @manage="backupView?.manageAccess($event)" @connect="connectDrive" />
+          <BackupPermissions v-else />
         </section>
       </main>
     </div>

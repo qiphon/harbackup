@@ -49,6 +49,11 @@ function save() {
   if (!device.value) return run("start", { provider: form.provider, user: form.user });
   return run("finish", { ...form, code: device.value.code });
 }
+async function toggle(event: Event, item: Entry) {
+  const input = event.target as HTMLInputElement;
+  await run("toggle", { id: item.id, enabled: input.checked });
+  input.checked = !!entries.value.find(entry => entry.id === item.id)?.enabled;
+}
 onMounted(() => run("list"));
 </script>
 
@@ -57,7 +62,7 @@ onMounted(() => run("list"));
     hint="添加和管理多个云盘账号" :note="entries.length + ' 个账号'" :pinned="!!device" collapsed>
     <small>每个启用的账号都会收到上方所选范围内的文件，包括已有文件。可能额外消耗移动流量。暂停或移除不会删除云端副本。</small>
     <div v-for="item in entries" :key="item.id" class="row">
-      <label><input type="checkbox" :disabled="busy" :checked="item.enabled" @change="run('toggle', { id: item.id, enabled: !item.enabled })" />{{ item.label }}</label>
+      <label><input type="checkbox" :disabled="busy" :checked="item.enabled" @change="toggle($event, item)" />{{ item.label }}</label>
       <button type="button" class="secondary" :disabled="busy" :aria-label="'移除 ' + item.label" @click="run('remove', { id: item.id })"><Trash2 :size="16" />移除</button>
       <small>{{ item.provider }} · {{ item.directory }} · {{ item.enabled ? item.status || '已启用' : '已暂停' }}</small>
     </div>

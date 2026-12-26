@@ -1,5 +1,5 @@
 import { seal, unseal } from './profile.mjs'
-import { deviceAuthorization, requireField, targetSettings, TargetFailure, tokens, transfer } from './cloudTransport.mjs'
+import { BearerRejected, deviceAuthorization, requireField, targetSettings, TargetFailure, tokens, transfer } from './cloudTransport.mjs'
 
 const vault = 'backup.targets.v1'
 const pausedKey = 'backup.targets.paused'
@@ -163,6 +163,23 @@ export function createCloudTargets(native, storage, account, upload) {
       const list = await update(undefined, true)
       if (rev !== generation || !list.some(t => t.id === state.target.id && t.enabled)) throw stopped
     }
+    async function renew(state) {
+      const { id } = state.target
+      await check(state)
+      try {
+        const renewed = await tokens(native, state.target)
+        const list = await update(rows => {
+          if (rev !== generation || !rows.some(t => t.id === id)) throw stopped
+          return rows.map(t => t.id === id ? { ...t, ...renewed } : t)
+        })
+        state.target = list.find(t => t.id === id)
+        if (!state.target?.enabled) throw stopped
+        state.refreshed = true
+      } catch (error) {
+        if (error === stopped) throw error
+        throw new TargetFailure('授权刷新失败，请检查网络或重新授权')
+      }
+    }
     function fail(state, error) {
       if (error === 'wifi' || error === 'paused') throw error
       if (error === stopped) { state.stopped = true; return }
@@ -194,33 +211,26 @@ export function createCloudTargets(native, storage, account, upload) {
       for (const state of live) {
         const { id } = state.target
         const verify = () => check(state)
-        let renewing = false
         try {
           await verify()
           const marker = completed(id) + file.version
           if (storage.getItem(marker)) { totals.skipped++; continue }
           const { expires } = state.target
-          if (expires && Date.now() + (state.refreshed ? 0 : 60000) >= expires) {
-            renewing = true
-            const renewed = await tokens(native, state.target)
-            const list = await update(rows => {
-              if (rev !== generation || !rows.some(t => t.id === id)) throw stopped
-              return rows.map(t => t.id === id ? { ...t, ...renewed } : t)
-            })
-            state.target = list.find(t => t.id === id)
-            if (!state.target?.enabled) throw stopped
-            state.refreshed = true
-            renewing = false
-          }
+          if (expires && Date.now() + (state.refreshed ? 0 : 60000) >= expires) await renew(state)
           const filename = 'autobackup-' + id + '-' + file.version.slice(0, 24) + '-' + storedName(name)
-          await transfer(native, upload, state.target, file, filename, verify)
+          const send = () => transfer(native, upload, state.target, file, filename, verify)
+          try { await send() }
+          catch (error) {
+            // Graph may revoke access before the advertised expiry. Only retry
+            // bearer requests, never a pre-authorized part URL or a 403.
+            if (!(error instanceof BearerRejected) || state.refreshed) throw error
+            await renew(state)
+            await send()
+          }
           state.consecutive = 0
           uploaded.push({ state, marker })
         } catch (error) {
-          if (error !== stopped) {
-            if (renewing) state.reason = '授权刷新失败，请检查网络或重新授权'
-            else if (++state.consecutive >= 3) state.reason = '连续上传失败，下次扫描重试'
-          }
+          if (error !== stopped && ++state.consecutive >= 3) state.reason = '连续上传失败，下次扫描重试'
           fail(state, error)
         }
       }

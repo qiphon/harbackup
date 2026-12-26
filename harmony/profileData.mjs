@@ -1,10 +1,11 @@
+import { validName } from './lan-pair.mjs'
 // Shared on-disk contract with ProfileFile.kt and src-tauri/src/baidu_auth.rs.
 const bookmarkKey='browser.bookmarks'
 const validText=v=>typeof v==='string' && v.trim() && !/[\x00-\x1f\x7f]/.test(v)
-function bookmarks(items) {
+export function bookmarks(items) {
   if (!Array.isArray(items)) throw '书签格式无效'
   return items.map(item=>{
-    const {title='',category='',url}=typeof item==='string'?{url:item}:item
+    const {title='',category='',url}=typeof item==='string'?{url:item}:item??{}
     if(typeof title!=='string'||typeof category!=='string'||[...title].length>120||
        [...category].length>32||!validText(url)) throw '书签格式无效'
     let parsed
@@ -57,7 +58,7 @@ export function readProfile(data,portable,storage) {
   if (!validText(folder) || !validText(login?.appKey) || !validText(login?.secretKey) ||
       (login.access_token!=null && !validText(login.access_token)) ||
       (login.refresh_token!=null && typeof login.refresh_token!=='string') ||
-      (name!=null && (!validText(name) || new TextEncoder().encode(name).length>96)) ||
+      (name!=null && !validName(name)) ||
       (scopes!=null && (!Array.isArray(scopes) || scopes.length>4 ||
        scopes.some(s=>!['files','folder','images','videos'].includes(s))))) throw '配置无效'
   const merged=new Map()
@@ -66,11 +67,23 @@ export function readProfile(data,portable,storage) {
       if(!merged.has(entry.url)) merged.set(entry.url,entry)
     }
   }
-  return {folder,login,scopes,name,apply() {
+  return {folder,login,scopes,name,bookmarkCount:settings?.bookmarks?.length??0,apply() {
     if(name) storage.setItem('lan.name',name)
     if(merged.size) {
       storage.setItem(bookmarkKey,JSON.stringify([...merged.values()]))
       globalThis.dispatchEvent?.(new Event('bookmarks-restored'))
     }
   }}
+}
+
+export function restorePrompt(data) {
+  const labels={files:'任意文件',folder:'文件夹',images:'图片',videos:'视频'}
+  return [
+    '恢复目录「'+data.folder+'」的设置并替换当前授权？',
+    data.login.access_token?'包含登录信息。':'未包含登录信息，恢复后需要重新授权。',
+    data.name && '局域网名称为「'+data.name+'」。',
+    data.scopes && '手动备份范围为'+(data.scopes.map(key=>labels[key]).join('、')||'空')+'。',
+    data.bookmarkCount>0 && '将按网址合并 '+data.bookmarkCount+' 条书签，保留本机已有条目。',
+    '自动备份将暂停，请重新选择文件夹和相册。'
+  ].filter(Boolean).join('\n')
 }

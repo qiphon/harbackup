@@ -1,4 +1,6 @@
 import { createDownloads } from './bt.mjs'
+import { bookmarkTitle } from './browser.mjs'
+import { browserAddress } from '../src/bookmarkStore.ts'
 import { createUploader } from './backupUpload.mjs'
 import { backupName, revisionKey } from './versions.mjs'
 import { beginTransfer, clearTransfers, transfers } from './transfers.mjs'
@@ -10,11 +12,23 @@ import { createScheduler } from './scheduler.mjs'
 import { validatePreferences } from '../src/browserPreferences.ts'
 import { parseEndpoint, parsePairCode } from '../src/lanPairing.ts'
 import { seal, unseal } from './profile.mjs'
-import { portableProfile, readProfile, history } from './profileData.mjs'
+import { portableProfile, readProfile, restorePrompt, history, bookmarks } from './profileData.mjs'
+import { validName } from './lan-pair.mjs'
+import { isPhoto } from '../src/photo.ts'
 const api = 'https://pan.baidu.com/rest/2.0/xpan/'
 const oauth = 'https://openapi.baidu.com/oauth/2.0/'
 const form = args => new URLSearchParams(args).toString()
+const maxConfigBytes = 4 * 1024 * 1024
+const configName = /^autobackup-config-[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}\.json$/i
+const originalName = name => name.replace(/^autobackup-file-[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}-(?=.)/i,'')
+const pathFor = (dir,name) => (dir==='/'?'':dir)+'/'+name
+const validSegment = part => part && part!=='.' && part!=='..' && !/[\\/\x00-\x1f\x7f]/.test(part)
+function home(value) {
+  if (typeof value!=='string' || /[\s\\]/.test(value) || new TextEncoder().encode(value).length>4096) throw '首页地址无效'
+  try { return browserAddress(link(value),4096) } catch { throw '首页地址无效' }
+}
 function directory(folder) {
+  folder=folder?.trim()
   if (!folder || /[\\/:*?"<>|\x00-\x1f]/.test(folder) || /^\.+$/.test(folder)) throw '应用目录名无效'
   return '/apps/' + folder
 }
@@ -26,7 +40,7 @@ function link(url) {
 function knownDevices(list=[]) {
   if (!Array.isArray(list) || list.length>32) throw '设备列表无效'
   return list.map(({name,ip})=>{
-    if(typeof name!=='string'||!name.trim()||name.length>96||typeof ip!=='string'||ip.endsWith('.255')) throw '设备信息无效'
+    if(!validName(name)||typeof ip!=='string'||ip.endsWith('.255')) throw '设备信息无效'
     parseEndpoint(ip+':1')
     return {name,ip}
   })
@@ -75,6 +89,7 @@ export function createCommands(native, storage = globalThis.localStorage) {
   let loading, refresh, authError = null
   let writes = Promise.resolve()
   const pauseCode = '设备授权码已过期，请重新获取。'
+  const renewalFailed = '续期失败，请检查网络后重试。已保留本机授权。'
   function expireCode() {
     if (pending && Date.now() >= pending.deadline) {
       pending = undefined
@@ -109,14 +124,33 @@ export function createCommands(native, storage = globalThis.localStorage) {
     expires: data.expires_in > 0 ? Date.now()+Number(data.expires_in)*1000 : 0
   })
   async function renew() {
-    if (!account.refresh_token || !account.expires || account.expires>Date.now()+60000) return
+    if (!account.access_token || !account.expires || account.expires>Date.now()+60000) return
     const rev=generation
     if (refresh?.rev===rev) return refresh.result
     const result=(async()=>{
-      const reply=await json(oauth+'token',{grant_type:'refresh_token',refresh_token:account.refresh_token,
-        client_id:account.appKey,client_secret:account.secretKey})
-      if(rev!==generation || !reply.access_token) throw '请重新授权百度网盘'
-      await persist(credentials(account,reply))
+      if (account.refresh_token) {
+        let reply
+        try {
+          reply=await json(oauth+'token',{grant_type:'refresh_token',refresh_token:account.refresh_token,
+            client_id:account.appKey,client_secret:account.secretKey}, {}, true)
+        } catch { /* A network failure is not a revocation. */ }
+        if (rev!==generation) throw '账号已切换'
+        if (reply?.access_token) {
+          await persist(credentials(account,reply))
+          return
+        }
+        if (!['invalid_grant','expired_token','invalid_client','invalid_refresh_token'].includes(reply?.error)) {
+          if (account.expires>Date.now()) return
+          throw renewalFailed
+        }
+      } else if (account.expires>Date.now()) return
+      const saved={appKey:account.appKey,secretKey:account.secretKey}
+      generation++
+      account=saved
+      authError='百度网盘授权已失效，请重新授权。'
+      resetSession()
+      await Promise.all([cloud.pauseAll(),persist(saved)])
+      throw '百度网盘授权已失效，请重新授权。'
     })()
     refresh={rev,result}
     try { await result } finally { if(refresh?.result===result) refresh=undefined }
@@ -153,9 +187,16 @@ export function createCommands(native, storage = globalThis.localStorage) {
     return result
   }
   async function list(dir, start=0) {
+    if (typeof dir!=='string' || !dir.startsWith('/') ||
+        (dir!=='/' && !dir.slice(1).split('/').every(validSegment)) ||
+        !Number.isSafeInteger(start) || start<0) throw '网盘目录或分页位置无效'
     const data = await disk(api+'file',{method:'list',dir,start,limit:100,order:'time',desc:1})
-    const items = data.list.map(f => {
-      const item = {id:String(f.fs_id), name:f.server_filename, size:f.size, folder:!!f.isdir,
+    const items = []
+    for (const f of data.list) {
+      const name=f.server_filename??f.path?.split('/').pop()
+      if (!/^[1-9]\d*$/.test(f.fs_id) || typeof name!=='string' || !validSegment(name) ||
+          (f.path!=null && f.path!==pathFor(dir,name))) continue
+      const item = {id:String(f.fs_id), name, size:f.size, folder:!!f.isdir,
         modified:Number(f.server_mtime || f.local_mtime || 0)*1000}
       const original = archived.exec(item.name)?.[1]
       if (original) item.archivedName=original
@@ -163,25 +204,32 @@ export function createCommands(native, storage = globalThis.localStorage) {
       if (previous && (previous.dir!==dir || previous.name!==item.name || previous.size!==item.size ||
         previous.modified!==item.modified || previous.md5!==f.md5 || previous.folder!==item.folder)) invalidate(item.id)
       if (!files.has(item.id)) files.set(item.id, {...item,dir,md5:f.md5})
-      return item
-    })
-    return {items,more:items.length===100}
+      items.push(item)
+    }
+    return {items,more:data.list.length===100}
   }
   async function download(a) {
     const item = files.get(a.id)
     if (!item || item.folder || item.dir !== (a.directory ?? directory(a.folder))) throw '请刷新目录'
-    if (a.config && (!/^autobackup-config-[\da-f-]{36}\.json$/i.test(item.name) || item.size>4194304)) throw '无效配置'
+    if (a.config && (!configName.test(item.name) || item.size>maxConfigBytes)) throw '无效配置'
     const result = await disk(api+'multimedia',{method:'filemetas',fsids:'['+item.id+']',dlink:1})
-    const url = new URL(result.list[0].dlink)
-    if (url.protocol!=='https:' || !url.hostname.endsWith('.baidu.com')) throw '下载地址无效'
+    const meta=result.list?.find(row=>String(row.fs_id)===item.id)
+    if (files.get(a.id)!==item || !meta || meta.path!==pathFor(item.dir,item.name) ||
+        meta.isdir || !Number.isSafeInteger(meta.size) || meta.size<0 || meta.size!==item.size ||
+        (item.md5 && meta.md5 && item.md5.toLowerCase()!==meta.md5.toLowerCase())) throw '云端文件已变化，请刷新目录。'
+    const url = new URL(link(meta.dlink))
+    if (url.protocol!=='https:' || url.port || !/(^|\.)(baidu|baidupcs)\.com$/.test(url.hostname)) throw '下载地址无效'
     url.searchParams.set('access_token',account.access_token)
-    return {url:url.href,name:item.name,size:item.size}
+    const md5=meta.md5??item.md5
+    return {url:url.href,name:item.name,size:item.size,checksum:/^[a-f\d]{32}$/i.test(md5)?md5.toLowerCase():undefined}
   }
   const name = () => storage.getItem('lan.name') || '鸿蒙设备'
   const lan = createLan(native, storage, devices, name)
   return invoke
   async function invoke(command,a={},guard) {
-    if (command.startsWith('baidu_') || command==='cloud_targets' || command==='media_backup' || command==='local_profile') {
+    if (command.startsWith('baidu_') || command.startsWith('drive_') ||
+        ['cloud_targets','media_backup','local_profile','upload_backup_file','backup_configuration',
+          'list_file_backups','download_backup_file','read_cloud_config'].includes(command)) {
       loading ??= native('credentials',{}).then(text=>{account=JSON.parse(text)}).catch(error=>{loading=undefined;throw error})
       await loading
     }
@@ -197,34 +245,48 @@ export function createCommands(native, storage = globalThis.localStorage) {
       case 'install_update': return updates.save(a.build)
       case 'update_progress': return native('updateProgress')
       case 'reset_update': return native('cancelUpdate')
-      case 'baidu_auth_status':
+      case 'baidu_auth_status': {
         expireCode()
-        return {status:account.access_token?'connected':pending?'pending':'idle',
-        user_code:pending?.user_code??null,saved_app_key:account.appKey??null,error:authError}
+        const rev=generation
+        let renewalError=null
+        try { await renew() } catch {
+          if (rev===generation) renewalError=renewalFailed
+        }
+        const status=account.access_token?'connected':pending?'pending':'idle'
+        return {status,user_code:pending?.user_code??null,
+          saved_app_key:status==='idle'?account.appKey??null:null,error:authError??renewalError}
+      }
       case 'baidu_start_device_auth': {
+        expireCode()
+        if (pending || account.access_token) throw '请先取消当前授权或断开连接。'
+        const appKey=a.appKey?.trim()
+        const secretKey=a.secretKey?.trim() || (appKey===account.appKey && account.secretKey)
+        if (!appKey || !secretKey) throw '请输入百度开放平台的 App Key 和 Secret Key。'
         const rev = ++generation
         authError = null
         pending = undefined
         resetSession()
         await cloud.pauseAll()
         if (rev!==generation) return
-        account = {appKey:a.appKey,secretKey:a.secretKey || (a.appKey===account.appKey && account.secretKey)}
-        if (!account.secretKey) throw '请输入 Secret Key'
-        await persist(account)
+        await persist({appKey,secretKey})
         if (rev!==generation) return
-        const code = await json(oauth+'device/code',{client_id:a.appKey,response_type:'device_code',scope:'basic,netdisk'})
-        if (!code.device_code || !code.user_code) throw '无法获取设备授权码。'
+        const code = await json(oauth+'device/code',{client_id:appKey,response_type:'device_code',scope:'basic,netdisk'})
+        const lifetime=Number(code.expires_in??600)
+        if (!code.device_code || !code.user_code || !Number.isFinite(lifetime) || lifetime<=0) throw '无法获取设备授权码。'
         const delay = Math.max(5, Number(code.interval) || 5)*1000
         const now = Date.now()
         if (rev===generation) pending = { ...code, delay, next:now+delay,
-          deadline:now+Math.max(1, Number(code.expires_in) || 600)*1000 }
+          deadline:now+Math.min(1800,lifetime)*1000 }
         return
       }
-      case 'baidu_open_device_page': return native('open',{url:'https://openapi.baidu.com/device'})
+      case 'baidu_open_device_page':
+        expireCode()
+        if (!pending) throw '请先获取设备授权码。'
+        return native('open',{url:'https://openapi.baidu.com/device'})
       case 'baidu_poll_device_auth': return pollDevice()
       case 'baidu_reset_auth':
         generation++; pending=undefined; authError=null; resetSession()
-        await Promise.all([cloud.pauseAll(),persist(a.forget?{}:{appKey:account.appKey,secretKey:account.secretKey})])
+        await Promise.all([cloud.pauseAll(),persist(a.forget||account.access_token?{}:{appKey:account.appKey,secretKey:account.secretKey})])
         return
       case 'clear_system_log': return clearLog(storage)
       case 'read_system_log': return readLog(storage,a.offset)
@@ -264,9 +326,10 @@ export function createCommands(native, storage = globalThis.localStorage) {
       case 'drive_list': return list(a.directory,a.offset)
       case 'list_file_backups': {
         const {items,more}=await list(directory(a.folder),a.offset)
-        const entries=items.filter(f=>!f.folder && !f.archivedName).map(f=>({...f,config:/^autobackup-config-[\da-f-]{36}\.json$/i.test(f.name),
-          name:f.name.replace(/^autobackup-file-[\da-f-]{36}-/i,'')}))
-        return {files:entries,names:entries.map(f=>f.name),has_more:more,
+        const visible=items.filter(f=>!f.folder && !f.archivedName)
+        const entries=visible.filter(f=>/^autobackup-(file|config)-/.test(f.name))
+          .map(f=>({...f,config:configName.test(f.name),name:originalName(f.name)}))
+        return {files:entries,names:visible.filter(f=>!f.name.startsWith('autobackup-config-')).map(f=>originalName(f.name)),has_more:more,
           versions:items.filter(f=>!f.folder && f.name.startsWith('autobackup-file-')).map(f=>revisionKey(f.name,f.size))}
       }
       case 'drive_archive':
@@ -305,7 +368,10 @@ export function createCommands(native, storage = globalThis.localStorage) {
         const attempt=++openAttempt
         const file=await download(a)
         if (attempt!==openAttempt) throw '预览已取消'
-        if (!a.direct && /\.(mp4|m4v|mov|webm)$/i.test(file.name) && file.size>1048576) {
+        const photo=isPhoto(file.name)
+        if (!file.size || (photo && file.size>32*1024*1024)) throw '空文件或图片超过 32 MiB，请下载后查看。'
+        if (!photo && !/\.(mp4|m4v|mov|webm|ogv|mkv|3gp|mp3|m4a|aac|wav|flac|ogg|oga|opus|weba)$/i.test(file.name.trimEnd())) throw '格式不支持预览'
+        if (!a.direct && !photo && file.size>1048576) {
           const ticket=await native('mediaOpen',file).catch(()=>null)
           if (typeof ticket==='string' && ticket.startsWith('https://harbackup.invalid/')) {
             if (attempt!==openAttempt) {
@@ -327,7 +393,8 @@ export function createCommands(native, storage = globalThis.localStorage) {
       case 'drive_download':
       case 'download_backup_file': {
         const file=await download(a)
-        const task=beginTransfer('网盘下载',file.name.replace(/^autobackup-file-[\da-f-]{36}-/i,''),file.size)
+        if (command==='download_backup_file') file.name=originalName(file.name)
+        const task=beginTransfer('网盘下载',file.name,file.size)
         try {
           const saved=await native('save',{...file,id:task.id})
           task.finish(saved?'已完成':'已取消')
@@ -338,23 +405,28 @@ export function createCommands(native, storage = globalThis.localStorage) {
         }
       }
       case 'read_cloud_config': {
-        const data=JSON.parse(await native('request',await download({...a,config:true})))
+        const rev=generation
+        const file=await download({...a,config:true})
+        const text=await native('request',{...file,config:true})
+        if (rev!==generation) throw '账号已切换'
+        if (new TextEncoder().encode(text).length>maxConfigBytes) throw '配置超过 4 MiB'
+        const data=JSON.parse(text)
         if (![1,2].includes(data.schema_version)) throw '不支持的配置版本'
-        if (data.lan_display_name!=null && (typeof data.lan_display_name!=='string'||data.lan_display_name.length>64)) throw '设备名无效'
-        if (data.bookmarks!=null) {
-          if (!Array.isArray(data.bookmarks)) throw '书签格式无效'
-          for (const entry of data.bookmarks) link(typeof entry==='string'?entry:entry.url)
-        }
+        if (data.lan_display_name!=null && !validName(data.lan_display_name)) throw '设备名无效'
         return {browser:data.browser==null?undefined:validatePreferences(data.browser),
-          lan_devices:knownDevices(data.lan_devices??[]),homepage:data.homepage == null ? undefined : link(data.homepage),lan_display_name:data.lan_display_name, bookmarks:data.bookmarks}
+          lan_devices:knownDevices(data.lan_devices??[]),homepage:data.homepage == null ? undefined : home(data.homepage),
+          lan_display_name:data.lan_display_name, bookmarks:data.bookmarks==null?undefined:bookmarks(data.bookmarks)}
       }
       case 'backup_configuration': {
         const rev=generation
         const path=directory(a.folder)+'/autobackup-config-'+await native('uuid')+'.json'
         if (rev!==generation) throw '账号已切换'
-        return upload(path,{text:JSON.stringify({schema_version:a.bookmarks?2:1,authorization_mode:'device_code',
+        const text=JSON.stringify({schema_version:a.bookmarks?2:1,authorization_mode:'device_code',
           browser:a.browser?validatePreferences(a.browser):undefined,lan_devices:devices(),
-          homepage:a.homepage ? link(a.homepage) : undefined,lan_display_name:name(),bookmarks:a.bookmarks})})
+          homepage:a.homepage ? home(a.homepage) : undefined,lan_display_name:name(),
+          bookmarks:a.bookmarks==null?undefined:bookmarks(a.bookmarks)})
+        if (new TextEncoder().encode(text).length>maxConfigBytes) throw '配置超过 4 MiB'
+        return upload(path,{text})
       }
       case 'upload_backup_file': {
         if (!a.name || /[\\/]/.test(a.name)) throw '文件名无效'
@@ -402,12 +474,19 @@ export function createCommands(native, storage = globalThis.localStorage) {
       }
       case 'open_browser': {
         const userAgent = a.userAgent || ''
-        if (typeof userAgent !== 'string' || /[^\x20-\x7e]/.test(userAgent) || userAgent.length > 2048) throw 'UA 无效'
+        if (typeof userAgent !== 'string' || /[^\x20-\x7e]/.test(userAgent) || userAgent.length > 512 ||
+          (a.userAgent != null && !userAgent.trim())) throw 'UA 无效'
         const style=a.dotSize || a.dotColor ? validatePreferences({mode:'system',custom:'',color:a.dotColor,size:a.dotSize}) : null
-        return native('open',{url:link(a.address),userAgent,...(style?{color:style.color,size:style.size}:{})})
+        let url
+        try { url = browserAddress(a.address) } catch { throw '请输入有效的 HTTP 或 HTTPS 网址。' }
+        return native('open',{url,userAgent,...(a.desktopMode===true?{desktop:true}:{}),
+          ...(style?{color:style.color,size:style.size}:{})})
       }
-      case 'bookmark_title': return new URL(link(a.address)).hostname
-      case 'restore_cloud_name': storage.setItem('lan.name',a.name.trim()); return
+      case 'bookmark_title': return bookmarkTitle(native, a.address)
+      case 'restore_cloud_name':
+        if (!validName(a.name)) throw '设备名无效'
+        storage.setItem('lan.name',a.name.trim())
+        return
       case 'restore_lan_devices': {
         const merged=new Map(devices().map(d=>[JSON.stringify(d),d]))
         for(const d of knownDevices(a.devices)) merged.set(JSON.stringify(d),d)
@@ -441,7 +520,7 @@ export function createCommands(native, storage = globalThis.localStorage) {
         const data=readProfile(await unseal(text,a.password),text.startsWith('AB1:'),storage)
         directory(data.folder)
         if (rev!==generation) throw '账号已切换'
-        if (!globalThis.confirm('恢复目录 '+data.folder+' 的设置并替换当前授权？书签按网址合并，自动备份将暂停，请重新选择文件夹和相册。')) return {done:false}
+        if (!globalThis.confirm(restorePrompt(data))) return {done:false}
         generation++
         resetSession()
         await cloud.pauseAll()
