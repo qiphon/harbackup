@@ -1,6 +1,10 @@
 # HarBackup 仓库协作
 
-修改共享界面或鸿蒙适配时，补充对应的回归测试。运行 `npm test`、`HARMONY_BUILD=1 npm run build -- --base ./` 和 `node harmony/bundle.mjs`。使用 DevEco 的 hvigorw 验证 HAP。推送后检查本仓库 harmony.yml 对应提交的测试和打包结果。
+修改共享界面或鸿蒙适配时，补充对应的回归测试。运行 `npm test`、`HARMONY_BUILD=1 npm run build -- --base ./` 和 `node harmony/bundle.mjs`。使用 DevEco 的 hvigorw 验证 HAP。
+
+## 完成任务后自动推送
+
+凡是修改本仓库代码、测试、配置、文档或 Skill 的任务，完成并验证后都要执行[自动提交、推送与构建检查](.agents/skills/autobackup-ci-check/SKILL.md)。默认自动提交并推送本次改动到 `origin/main`，无需再次确认。用户另有分支或交付要求时，以当次指示为准。推送后核对远端提交，检查本仓库 `harmony.yml` 对应提交的测试和打包结果。
 
 ## 界面开发
 

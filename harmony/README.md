@@ -17,7 +17,7 @@ ohpm install --all
 hvigorw assembleHap --mode module -p product=default -p module=entry@default -p buildMode=release --no-daemon
 ```
 
-HarBackup 的 harmony.yml 在主分支推送和 PR 时测试离线页面并打包，生成 AutoBackup-HarmonyOS-unsigned.hap 和 SHA256SUMS。Actions 的 versionCode 使用运行序号。真机调试可在 DevEco Studio 的 Project Structure → Signing Configs 配置自己的证书和设备 Profile，在本地签名，勿提交签名材料或含密码的构建配置。
+HarBackup 的 harmony.yml 在主分支推送和 PR 时测试离线页面并打包，生成 AutoBackup-HarmonyOS-unsigned.hap 和 SHA256SUMS。Actions 的 versionCode 使用运行序号。真机调试、给已有 HAP 签名和发布前验签见[鸿蒙应用签名清单](../docs/harmony-signing.md)。勿提交签名材料或含密码的构建配置。
 
 ## 备份和传输
 
