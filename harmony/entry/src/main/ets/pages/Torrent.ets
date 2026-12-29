@@ -158,7 +158,9 @@ async function udpTracker(a: TorrentInput): Promise<string> {
   } finally { await channel.close().catch(() => {}); }
 }
 
-class Peer {
+// Shared bounded byte queue. Torrent and camera callers independently enforce
+// their public and private destination policies before opening a socket.
+export class TcpPeer {
   private channel: socket.TCPSocket = socket.constructTCPSocketInstance();
   private queue: Uint8Array[] = [];
   private buffered: number = 0;
@@ -221,7 +223,7 @@ class Peer {
 }
 
 export class Torrent {
-  private peers: Map<string, Peer> = new Map();
+  private peers: Map<string, TcpPeer> = new Map();
   private trackers: number = 0;
 
   async perform(input: Object): Promise<Object> {
@@ -243,7 +245,7 @@ export class Torrent {
     }
     if (a.op === 'connect') {
       if (!publicV4(a.ip) || !portAllowed(a.port) || this.peers.size >= 16 || existing) throw new Error('endpoint');
-      const peer = new Peer();
+      const peer = new TcpPeer();
       this.peers.set(a.id, peer);
       try {
         await deadline(peer.connect(a.ip, a.port), 6000);

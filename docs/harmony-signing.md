@@ -16,7 +16,7 @@
 | [应用标识](../harmony/AppScope/app.json5) | `bundleName = com.qiphon.autobackup`，`vendor = qiphon`，桌面名称 `AutoBackup` |
 | [工程和产品](../harmony/build-profile.json5) | 在 DevEco Studio 打开 `harmony/`，选择 `HarmonyOS`、产品 `default`、模块目标 `entry@default` |
 | [设备与入口](../harmony/entry/src/main/module.json5) | 手机、平板，最低 HarmonyOS 5.0.0（API 12），入口 `EntryAbility` |
-| 版本 | 源码为 `versionName = 1.0.0`、`versionCode = 1`。Actions 打包时把 `versionCode` 改为 `GITHUB_RUN_NUMBER` |
+| 版本 | 源码为 `versionName = 1.0.1`、`versionCode = 2`。Actions 打包时把 `versionCode` 改为 `GITHUB_RUN_NUMBER` |
 
 - [ ] 在 [AppGallery Connect](https://developer.huawei.com/consumer/cn/service/josp/agc/index.html)（AGC）确认团队、应用归属和证书管理权限。手动申请 Profile 时选择对应的 HarmonyOS 应用，包名须与待签 HAP 一致。已有应用先联系原维护人确认发布密钥的保管方式。
 - [ ] 调试时确认目标设备在调试 Profile 的授权范围内。手动登记设备用 **UDID**，可在 DevEco Studio 的设备信息中查看。下文 `hdc` 连接用的是目标 ID，两者用途不同。
@@ -96,6 +96,6 @@ java -jar "$SIGN_TOOL" sign-app -mode localSign \
 ## 发布与升级
 
 - **覆盖安装**　保持包名和可连续升级的签名身份，递增 `versionCode`。同时使用本地构建和 Actions 时，与已分发的最高版本号比较。正式发布前在保留旧版数据的测试设备上验证升级。
-- **GitHub Release**　按[更新逻辑](../harmony/update.mjs)，使用指向 `main` 的正式 Release，标签如 `v1.0.1`，对应的 `versionName` 应高于已安装版本。优先上传 `AutoBackup-HarmonyOS-signed.hap` 或 `entry-default-signed.hap`，确认 GitHub 提供该文件的 SHA-256 摘要。应用只校验并保存文件。能否安装取决于设备和分发策略，勿公开分发含测试设备信息的调试包。
-- **Actions**　现有流程无需签名 Secrets。[原生查询](../harmony/entry/src/main/ets/pages/Updates.ets)和前端都按 `AutoBackup-HarmonyOS-unsigned` 查找产物。将来如需自动签名，另设受保护的发布作业，只签经过审核的可信构建，禁止 PR 读取发布密钥，保留现有未签名产物名称。
+- **GitHub Release**　按[更新逻辑](../harmony/update.mjs)，正式 Release 的标签应与目标分支版本匹配，例如从 `release-1.0.1` 发布 `v1.0.1`，对应的 `versionName` 应高于已安装版本。优先上传 `AutoBackup-HarmonyOS-signed.hap` 或 `entry-default-signed.hap`，确认 GitHub 提供该文件的 SHA-256 摘要。应用只校验并保存文件。能否安装取决于设备和分发策略，勿公开分发含测试设备信息的调试包。
+- **Actions**　现有流程无需签名 Secrets。应用按已安装版本检查对应 `release-X.Y.Z` 分支的成功构建。[原生查询](../harmony/entry/src/main/ets/pages/Updates.ets)和前端都按 `AutoBackup-HarmonyOS-unsigned` 查找产物。将来如需自动签名，另设受保护的发布作业，只签经过审核的可信构建，禁止 PR 读取发布密钥，保留现有未签名产物名称。
 - **应用市场**　按 AGC 对应渠道确认应用记录、签名托管方式、发布 Profile 和上架包格式。当前工作流只产出单模块 HAP，未生成上架用的 App Pack（`.app`），也未执行提交审核。

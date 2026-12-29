@@ -7,6 +7,10 @@ mod motion;
 mod quartz;
 #[cfg(any(target_os = "macos", test))]
 mod stream;
+#[cfg(any(windows, test))]
+mod touchpad;
+#[cfg(windows)]
+mod windows;
 use crate::{
     cast::{cipher, open, seal},
     lan_sharing::shared,
@@ -144,12 +148,20 @@ pub async fn mouse_allow(
     link: String,
     keyboard: Option<bool>,
     typing: Option<bool>,
+    upgrade: Option<bool>,
 ) -> Result<(), String> {
     main_only(&window)?;
     let sharing = shared(window.app_handle()).await?;
     let key = pointer_cipher(&sharing.screen_key(&link).await?);
     let typing = typing.unwrap_or(false);
     let keyboard = keyboard.unwrap_or(false);
+    if upgrade == Some(true) {
+        return if keyboard && !typing && sharing.upgrade_pointer(&link).await {
+            Ok(())
+        } else {
+            Err("鼠标授权已结束，请重新允许对方控制本机鼠标和键盘。".into())
+        };
+    }
     let mut inbox = if typing {
         if !keyboard {
             return Err("请先允许键盘共享。".into());
@@ -187,24 +199,24 @@ pub async fn mouse_allow(
             } else {
                 runtime.block_on(next)
             };
-            let Some((expected, bytes)) = item else { break };
-            let Ok(data) = open(&key, &mut bytes.to_vec()) else {
+            let Some(frame) = item else { break };
+            let Ok(data) = open(&key, &mut frame.body.to_vec()) else {
                 break;
             };
             let Ok((nonce, packet)) = serde_json::from_str::<(String, Packet)>(&data) else {
                 break;
             };
-            if nonce != expected {
+            if nonce != frame.challenge {
                 break;
             }
             if apply(&mut mouse, &mut held, &mut last_position, &packet, typing).is_err() {
                 break;
             }
             if !typing && let Some(gesture) = packet.gesture {
-                playback.apply(&mut mouse, gesture, keyboard && packet.gesture_keys);
+                playback.apply(&mut mouse, gesture, frame.keyboard && packet.gesture_keys);
             }
             if let Some(stroke) = &packet.stroke
-                && (!keyboard || input::type_key(&mut mouse, stroke).is_err())
+                && (!frame.keyboard || input::type_key(&mut mouse, stroke).is_err())
             {
                 break;
             }
@@ -256,7 +268,7 @@ pub async fn mouse_send(
     packet: Option<Packet>,
     keyboard: Option<bool>,
     typing: Option<bool>,
-) -> Result<String, String> {
+) -> Result<Option<String>, String> {
     main_only(&window)?;
     let sharing = shared(window.app_handle()).await?;
     let key = pointer_cipher(&sharing.screen_key(&link).await?);
@@ -273,7 +285,8 @@ pub async fn mouse_send(
     };
     // The empty authorization probe can include a cold connection. Never
     // extend the deadline for input packets or replay them after a timeout.
-    let timeout = if packet.is_none() && !typing {
+    let probe = packet.is_none();
+    let timeout = if probe && !typing {
         Duration::from_secs(2)
     } else {
         Duration::from_millis(450)
@@ -287,20 +300,34 @@ pub async fn mouse_send(
         let json = serde_json::to_string(&(challenge, packet)).map_err(|_| "鼠标数据无效")?;
         request = request.body(seal(&key, json)?);
     }
-    let mut response = request
-        .send()
-        .await
-        .and_then(|r| r.error_for_status())
+    mouse_reply(request.send().await, endpoint, probe).await
+}
+
+// Null tells the controller to negotiate a fresh pointer-only challenge.
+// Never retry a packet, a typing-only request, or a transport failure.
+async fn mouse_reply(
+    reply: reqwest::Result<reqwest::Response>,
+    endpoint: &str,
+    probe: bool,
+) -> Result<Option<String>, String> {
+    use reqwest::StatusCode;
+    if probe && endpoint == "keyboard" && reply.as_ref().is_ok_and(|response| {
+        matches!(response.status(), StatusCode::FORBIDDEN | StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED)
+    }) {
+        return Ok(None);
+    }
+    let mut response = reply
+        .and_then(reqwest::Response::error_for_status)
         .map_err(|err| {
-            if typing {
+            if endpoint == "typing" {
                 "请确认双方已升级，并在对方设备上选择「仅允许键盘输入」。"
             } else if err.is_timeout() {
                 "跨屏连接超时，请检查两台设备的网络。"
             } else if err.status() == Some(reqwest::StatusCode::SERVICE_UNAVAILABLE) {
                 "对方设备处理输入超时，请稍后重试。"
             } else if err.status() == Some(reqwest::StatusCode::FORBIDDEN) {
-                if keyboard.unwrap_or(false) {
-                    "请在对方电脑上允许控制鼠标和键盘。旧版不支持键盘时，请改用仅鼠标模式。"
+                if endpoint == "keyboard" {
+                    "请在对方电脑上重新允许控制鼠标和键盘。"
                 } else {
                     "请在对方电脑上选择「允许对方控制本机鼠标」。"
                 }
@@ -317,7 +344,7 @@ pub async fn mouse_send(
     }
     let nonce = String::from_utf8(data).map_err(|_| "鼠标响应无效")?;
     uuid::Uuid::parse_str(&nonce).map_err(|_| "鼠标响应无效")?;
-    Ok(nonce)
+    Ok(Some(nonce))
 }
 
 #[derive(Default, Serialize)]
@@ -327,9 +354,12 @@ pub struct Sample {
     displays: Vec<[f64; 5]>,
     #[cfg(target_os = "macos")]
     background: bool,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(windows, target_os = "macos"))]
     #[serde(skip_serializing_if = "Option::is_none")]
     session: Option<u32>,
+    #[cfg(windows)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    swipe: Option<gesture::Gesture>,
     #[cfg(target_os = "macos")]
     #[serde(rename = "gestureTap", skip_serializing_if = "Option::is_none")]
     gesture_tap: Option<bool>,
@@ -380,6 +410,54 @@ pub async fn mouse_show_error(window: WebviewWindow) -> Result<(), String> {
         window.set_focus().map_err(fail)?;
     }
     Ok(())
+}
+
+pub(crate) fn desktop_swipe(device: &mut impl enigo::Keyboard, name: &str) -> bool {
+    use gesture::Swipe;
+    let action = match name {
+        "spaceLeft" => Swipe::SpaceLeft,
+        "spaceRight" => Swipe::SpaceRight,
+        "overview" => Swipe::Overview,
+        "appWindows" => Swipe::AppWindows,
+        "desktop" => Swipe::Desktop,
+        "launcher" => Swipe::Launcher,
+        _ => return false,
+    };
+    action.perform(device, cfg!(target_os = "macos"));
+    true
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) use quartz::stop_edge;
+
+#[cfg(target_os = "macos")]
+pub(crate) async fn edge_gestures(window: &WebviewWindow, enter: bool) {
+    use tauri::Emitter;
+    let Ok(owner) = window.ns_window().map(|ptr| ptr as usize) else {
+        return;
+    };
+    let app = window.app_handle().clone();
+    let _ = on_main(window, move |_| {
+        if enter {
+            quartz::start_edge(owner, move |name| {
+                let event = serde_json::json!({ "type": "action", "name": name });
+                let _ = app.emit_to("main", "edge-input", event);
+            });
+        } else {
+            stop_edge(owner);
+        }
+    })
+    .await;
+}
+
+#[cfg(target_os = "macos")]
+#[tauri::command]
+pub async fn mouse_gesture_access(
+    window: WebviewWindow,
+    request: bool,
+) -> Result<&'static str, String> {
+    main_only(&window)?;
+    on_main(&window, move |_| quartz::access(request)).await?
 }
 
 #[cfg(target_os = "macos")]
@@ -467,7 +545,8 @@ async fn drive_panel(
             Some(keyboard),
             None,
         )
-        .await?;
+        .await?
+        .ok_or("跨屏授权已失效。")?;
         if target.is_some() {
             return Ok(target);
         }
@@ -489,6 +568,48 @@ pub async fn mouse_position(
     let mut sample = Sample::default();
     #[cfg(not(target_os = "macos"))]
     let _ = (session, keyboard, delay);
+    #[cfg(windows)]
+    {
+        if mode == "touchpad" && keyboard == Some(true) && focused(&window)? {
+            let owner = window.hwnd().map_err(fail)?.0 as usize;
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            window
+                .run_on_main_thread(move || {
+                    let _ = tx.send(windows::start(owner));
+                })
+                .map_err(fail)?;
+            if let Ok(Some(id)) = rx.await {
+                sample.session = Some(id);
+                // Release the raw input subscription even if the view disappears.
+                tauri::async_runtime::spawn(async move {
+                    loop {
+                        tokio::time::sleep(LEASE).await;
+                        let (tx, rx) = tokio::sync::oneshot::channel();
+                        if window
+                            .run_on_main_thread(move || {
+                                let _ = tx.send(windows::release(id, true));
+                            })
+                            .is_err()
+                            || rx.await != Ok(false)
+                        {
+                            break;
+                        }
+                    }
+                });
+            }
+            return Ok(sample);
+        }
+        if let Some(id) = session
+            && mode == "release"
+        {
+            window
+                .run_on_main_thread(move || {
+                    windows::release(id, false);
+                })
+                .map_err(fail)?;
+            return Ok(sample);
+        }
+    }
     #[cfg(target_os = "macos")]
     {
         // Hidden WKWebViews throttle JS timers. Pace the next sample natively.
@@ -511,8 +632,9 @@ pub async fn mouse_position(
                     // Pace the lease in Rust so a throttled JS timer cannot
                     // stall motion. A late ping cannot renew a newer panel.
                     tokio::time::sleep(Duration::from_millis(400)).await;
-                    if on_main(&window, move |_| mac::renew(id)).await? {
+                    if let Some(available) = on_main(&window, move |_| mac::renew(id)).await? {
                         sample.session = Some(id);
+                        sample.gesture_tap = Some(available);
                     }
                 }
                 "release" => on_main(&window, move |_| mac::finish(id, None)).await??,
@@ -570,6 +692,10 @@ pub async fn mouse_position(
         return Err("窗口已失去焦点".into());
     }
     if mode == "move" {
+        #[cfg(windows)]
+        if let Some(id) = session {
+            sample.swipe = windows::take(id);
+        }
         let cursor_pos = cursor(&window)?;
         let (delta, recenter) = slot
             .as_mut()
@@ -624,6 +750,26 @@ pub async fn mouse_position(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn fallback_is_limited_to_an_unavailable_keyboard_probe() {
+        let nonce = uuid::Uuid::new_v4().to_string();
+        let response = |code: u16| {
+            Ok(reqwest::Response::from(
+                tauri::http::Response::builder().status(code).body(nonce.clone()).unwrap(),
+            ))
+        };
+        for code in [403, 404, 405] {
+            assert_eq!(mouse_reply(response(code), "keyboard", true).await.unwrap(), None);
+            assert!(mouse_reply(response(code), "keyboard", false).await.is_err());
+            assert!(mouse_reply(response(code), "typing", true).await.is_err());
+            assert!(mouse_reply(response(code), "pointer", true).await.is_err());
+        }
+        for code in [410, 500, 503] {
+            assert!(mouse_reply(response(code), "keyboard", true).await.is_err());
+        }
+        assert_eq!(mouse_reply(response(200), "keyboard", true).await.unwrap(), Some(nonce));
+    }
 
     #[derive(Default)]
     struct MockMouse {
@@ -713,6 +859,130 @@ mod tests {
             .bounded()
             .is_none()
         );
+    }
+
+    #[test]
+    fn mac_swipe_direction_and_shortcuts_match_across_system_versions() {
+        use enigo::Key;
+        use gesture::{Gesture, Phase, Swipe, dock_frame};
+        for (modern, motion, offset, action, key) in [
+            (false, 2, -0.5, Swipe::Overview, Key::UpArrow),
+            (true, 2, 0.5, Swipe::Overview, Key::UpArrow),
+            (true, 2, -0.5, Swipe::AppWindows, Key::DownArrow),
+            (true, 1, -0.5, Swipe::SpaceLeft, Key::LeftArrow),
+            (true, 1, 0.5, Swipe::SpaceRight, Key::RightArrow),
+        ] {
+            let Gesture::Dock {
+                progress, velocity, ..
+            } = dock_frame(Phase::End, motion, offset, offset * 2., modern)
+            else {
+                unreachable!()
+            };
+            assert_eq!(Swipe::dock(motion, progress), Some(action));
+            assert_eq!(velocity, progress * 2.);
+            let mut device = MockMouse::default();
+            action.perform(&mut device, true);
+            assert_eq!(
+                device.keys,
+                [
+                    (Key::Control, Direction::Press),
+                    (key, Direction::Click),
+                    (Key::Control, Direction::Release),
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn edge_commits_only_the_current_completed_mac_swipe() {
+        use gesture::{DockSwipe, Phase::*, Swipe, dock_frame};
+        let mut swipe = DockSwipe::default();
+        let mut send = |phase, motion, p| swipe.update(dock_frame(phase, motion, p, 0., false));
+        assert_eq!(send(End, 1, 0.6), None);
+        assert_eq!(send(Begin, 1, 0.), None);
+        assert_eq!(send(Change, 1, 0.6), None);
+        assert_eq!(send(End, 1, 0.), Some(Swipe::SpaceRight));
+        assert_eq!(send(End, 1, 0.6), None);
+        assert_eq!(send(Change, 2, -0.8), None);
+        assert_eq!(send(Cancel, 2, -0.8), None);
+        assert_eq!(send(End, 2, -0.8), None);
+        assert_eq!(send(Begin, 2, -0.8), None);
+        assert_eq!(send(End, 1, 0.), None);
+        assert_eq!(send(Change, 2, -0.7), None);
+        assert_eq!(send(End, 2, 0.), Some(Swipe::Overview));
+    }
+
+    #[test]
+    fn precision_swipes_only_send_bounded_actions_with_keyboard_consent() {
+        use enigo::Key;
+        let mut device = MockMouse::default();
+        let mut player = gesture::Playback::default();
+        for (action, expected) in [
+            ("spaceRight", Key::RightArrow),
+            ("spaceLeft", Key::LeftArrow),
+            ("nextApp", Key::Tab),
+            ("previousApp", Key::Tab),
+        ] {
+            let swipe: gesture::Gesture = serde_json::from_value(serde_json::json!({
+                "kind":"swipe", "action":action
+            }))
+            .unwrap();
+            player.apply(&mut device, swipe, false);
+            assert!(device.keys.is_empty());
+            player.apply(&mut device, swipe, true);
+            assert!(
+                device.keys.contains(&(expected, Direction::Click)),
+                "{action}"
+            );
+            device.keys.clear();
+        }
+        let invalid = serde_json::from_str(r#"{"kind":"swipe","action":"arbitrary"}"#).unwrap();
+        player.apply(&mut device, invalid, true);
+        assert!(device.keys.is_empty());
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn dock_end_without_progress_uses_last_change_once_and_honors_cancel() {
+        use gesture::{Gesture, Phase::*};
+        let mut mouse = MockMouse::default();
+        let mut player = gesture::Playback::default();
+        let dock = |phase, progress| Gesture::Dock {
+            phase,
+            motion: 2,
+            progress,
+            velocity: 0.,
+        };
+        for g in [
+            dock(Begin, 0.),
+            dock(Change, -0.6),
+            dock(End, 0.),
+            dock(End, 0.),
+        ] {
+            player.apply(&mut mouse, g, true);
+        }
+        assert_eq!(
+            mouse.keys,
+            [
+                (enigo::Key::Meta, Direction::Press),
+                (enigo::Key::Tab, Direction::Click),
+                (enigo::Key::Meta, Direction::Release),
+            ]
+        );
+        mouse.keys.clear();
+        for g in [
+            dock(Begin, 0.),
+            dock(Change, -0.6),
+            dock(Change, 0.),
+            dock(End, 0.),
+            dock(Begin, 0.),
+            dock(Change, 0.5),
+            dock(Cancel, 0.),
+            dock(End, 0.),
+        ] {
+            player.apply(&mut mouse, g, true);
+        }
+        assert!(mouse.keys.is_empty());
     }
 
     #[cfg(not(target_os = "macos"))]

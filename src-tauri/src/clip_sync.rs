@@ -102,11 +102,11 @@ pub async fn clip_start(
             {
                 break;
             }
-            if let Ok((expected, bytes)) = inbox.try_recv() {
-                let Ok(frame) = open(&key, &mut bytes.to_vec()) else {
+            if let Ok(message) = inbox.try_recv() {
+                let Ok(frame) = open(&key, &mut message.body.to_vec()) else {
                     break;
                 };
-                let Some(text) = frame.strip_prefix(&expected).filter(|s| valid(s)) else {
+                let Some(text) = frame.strip_prefix(&message.challenge).filter(|s| valid(s)) else {
                     break;
                 };
                 if board.set_text(text.to_owned()).is_err() {

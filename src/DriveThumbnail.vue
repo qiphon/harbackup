@@ -11,9 +11,11 @@ async function loadThumbnail(directory: string, id: string, key: string) {
   running++;
   try {
     if (!active.has(key)) return "";
-    const bytes = await invoke<ArrayBuffer>("drive_thumbnail", { directory, id });
-    if (!bytes?.byteLength) return "";
+    const bytes = await invoke<ArrayBuffer | number[]>("drive_thumbnail", { directory, id });
+    // Mobile bridges may return a JSON byte array instead of an ArrayBuffer.
+    if (!bytes) return "";
     const data = new Uint8Array(bytes);
+    if (!data.length) return "";
     const type = ({255:"jpeg",137:"png",71:"gif",82:"webp"} as Record<number,string>)[data[0]];
     if (!type) return "";
     return await new Promise<string>(resolve => {
@@ -30,7 +32,7 @@ async function loadThumbnail(directory: string, id: string, key: string) {
 <script setup lang="ts">
 import { onMounted, onUnmounted, ref, watch } from "vue";
 import { Image } from "@lucide/vue";
-const props = defineProps<{ directory: string; id: string }>();
+const props = defineProps<{ directory: string; id: string; fallback?: boolean }>();
 const box = ref<HTMLElement>();
 const visible = ref(false);
 const src = ref("");
@@ -62,9 +64,10 @@ watch(() => [props.directory, props.id, visible.value] as const, ([directory, id
 });
 </script>
 <template>
-  <span ref="box" class="thumbnail" aria-hidden="true">
+  <span ref="box" class="thumbnail" :class="{ fallback }" :aria-hidden="!fallback">
     <img v-if="src" :src="src" alt="" decoding="async" @error="src = ''" />
-    <Image v-else :size="21" />
+    <Image v-else-if="!fallback" :size="21" />
+    <small v-if="fallback && src">网盘缩略图</small>
   </span>
 </template>
 <style scoped>
@@ -73,4 +76,6 @@ watch(() => [props.directory, props.id, visible.value] as const, ([directory, id
   overflow: hidden; border-radius: 8px; background: var(--muted); color: var(--primary);
 }
 img { width: 100%; height: 100%; object-fit: cover; min-height: 0; }
+.fallback { width: 100%; height: auto; background: transparent; }
+.fallback img { object-fit: contain; height: min(34vh, 320px); }
 </style>

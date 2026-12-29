@@ -787,3 +787,248 @@ fn drive_root_keeps_folders_and_original_names() {
         assert!(client(&server).list_drive(TOKEN, bad, 0).is_err());
     }
 }
+
+#[test]
+fn acknowledged_progress_can_cancel_before_commit_and_preserve_checkpoint() {
+    let mut server = Server::new();
+    let prepared = precreate(
+        &mut server,
+        r#"{"errno":0,"uploadid":"session+1","block_list":[0,2]}"#,
+    );
+    let first = part(
+        &mut server,
+        "0",
+        "abc",
+        r#"{"md5":"900150983cd24fb0d6963f7d28e17f72"}"#,
+    );
+    let last = part(
+        &mut server,
+        "2",
+        "g",
+        r#"{"md5":"b2f5ff47436671b6e533d8dc3614845d"}"#,
+    );
+    let create = server
+        .mock("POST", "/rest/2.0/xpan/file")
+        .match_query(upload_query("create"))
+        .expect(0)
+        .create();
+    let mut saved = None;
+    let mut sent = 0;
+    let result = client(&server).upload_observed(
+        TOKEN,
+        PATH,
+        &mut Cursor::new(b"abcdefg"),
+        3,
+        None,
+        |state| {
+            saved = Some(serde_json::to_string(state).unwrap());
+            Ok(())
+        },
+        |bytes| {
+            sent += bytes;
+            if sent > 0 {
+                return Err(std::io::Error::other("stop"));
+            }
+            Ok(())
+        },
+    );
+    assert!(matches!(result, Err(Error::InputIo(_))));
+    assert_eq!(sent, 4);
+    let checkpoint = saved.unwrap();
+    assert!(!checkpoint.contains(TOKEN));
+    assert!(checkpoint.contains("session+1"));
+    for request in [prepared, first, last, create] {
+        request.assert();
+    }
+}
+
+fn directory_list(server: &mut Server, dir: &str, probe: bool, body: &str) -> mockito::Mock {
+    let mut params = vec![
+        ("method", "list"),
+        ("access_token", TOKEN),
+        ("dir", dir),
+        ("start", "0"),
+        ("limit", if probe { "1" } else { "100" }),
+    ];
+    if !probe {
+        params.extend([("order", "time"), ("desc", "1")]);
+    }
+    server
+        .mock("GET", "/rest/2.0/xpan/file")
+        .match_query(form(&params))
+        .with_body(body)
+        .create()
+}
+
+fn mkdir(server: &mut Server, dir: &str, body: &str) -> mockito::Mock {
+    server
+        .mock("POST", "/rest/2.0/xpan/file")
+        .match_query(upload_query("create"))
+        .match_body(form(&[
+            ("path", dir),
+            ("size", "0"),
+            ("isdir", "1"),
+            ("rtype", "0"),
+            ("block_list", "[]"),
+        ]))
+        .with_body(body)
+        .create()
+}
+
+const MISSING: &str = r#"{"errno":-9}"#;
+const EMPTY_DIR: &str = r#"{"errno":0,"list":[]}"#;
+
+#[test]
+fn manual_and_album_batches_create_missing_parents_and_relist_before_dedup() {
+    let mut server = Server::new();
+    let app = "/apps/autobackup";
+    let parent = "/apps/autobackup/aaa";
+    let destination = "/apps/autobackup/aaa/家庭 照片";
+    let requests = [
+        directory_list(&mut server, destination, false, MISSING),
+        directory_list(&mut server, parent, true, MISSING),
+        directory_list(&mut server, app, true, EMPTY_DIR),
+        mkdir(
+            &mut server,
+            parent,
+            r#"{"errno":0,"isdir":1,"path":"/apps/autobackup/aaa"}"#,
+        ),
+        mkdir(&mut server, destination, r#"{"errno":-8}"#),
+        directory_list(&mut server, destination, true, EMPTY_DIR),
+        directory_list(
+            &mut server,
+            destination,
+            false,
+            r#"{"errno":0,"list":[
+            {"fs_id":7,"path":"/apps/autobackup/aaa/家庭 照片/a.jpg","isdir":0,"size":99},
+            {"fs_id":8,"path":"/apps/autobackup/aaa/家庭 照片2/b.jpg","isdir":0,"size":4}
+        ]}"#,
+        ),
+    ];
+    let (files, more) = client(&server)
+        .list_for_upload(TOKEN, destination, 0)
+        .unwrap();
+    assert!(!more);
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].fs_id, 7);
+    for request in requests {
+        request.assert();
+    }
+}
+
+#[test]
+fn upload_recovers_a_missing_app_and_child_without_renaming_the_file() {
+    let mut server = Server::new();
+    let path = "/apps/autobackup/aaa/autobackup-config-test.json";
+    let precreate = |server: &mut Server, body: &str| {
+        server
+            .mock("POST", "/rest/2.0/xpan/file")
+            .match_query(upload_query("precreate"))
+            .match_body(Matcher::UrlEncoded("path".into(), path.into()))
+            .with_body(body)
+            .create()
+    };
+    let requests = [
+        precreate(&mut server, r#"{"error_code":31066}"#),
+        directory_list(&mut server, "/apps/autobackup", true, MISSING),
+        mkdir(
+            &mut server,
+            "/apps/autobackup",
+            r#"{"errno":0,"isdir":1,"path":"/apps/autobackup"}"#,
+        ),
+        mkdir(
+            &mut server,
+            "/apps/autobackup/aaa",
+            r#"{"errno":0,"isdir":1,"path":"/apps/autobackup/aaa"}"#,
+        ),
+        precreate(
+            &mut server,
+            &format!(r#"{{"errno":0,"return_type":2,"fs_id":6,"size":2,"path":"{path}"}}"#),
+        ),
+    ];
+    let result = client(&server)
+        .upload(TOKEN, path, &mut Cursor::new(b"{}"), 4)
+        .unwrap();
+    assert_eq!(result.path, path);
+    for request in requests {
+        request.assert();
+    }
+}
+
+#[test]
+fn existing_backups_browsing_and_denied_listings_never_create_directories() {
+    let mut server = Server::new();
+    let no_writes = server
+        .mock("POST", "/rest/2.0/xpan/file")
+        .match_query(Matcher::Any)
+        .expect(0)
+        .create();
+    let dir = "/apps/autobackup/aaa";
+    let client = client(&server);
+    let browse = directory_list(&mut server, dir, false, MISSING);
+    assert!(matches!(
+        client.list_file_backups(TOKEN, dir, 0),
+        Err(Error::Api { code: -9, .. })
+    ));
+    let available = directory_list(&mut server, dir, false, EMPTY_DIR);
+    assert!(client.list_for_upload(TOKEN, dir, 0).unwrap().0.is_empty());
+    let denied = directory_list(&mut server, dir, false, r#"{"errno":-6}"#);
+    assert!(matches!(
+        client.list_for_upload(TOKEN, dir, 0),
+        Err(Error::Api { code: -6, .. })
+    ));
+    for request in [browse, available, denied, no_writes] {
+        request.assert();
+    }
+}
+
+#[test]
+fn a_conflicting_file_or_renamed_directory_stops_the_batch() {
+    for response in [
+        r#"{"errno":0,"isdir":0,"path":"/apps/autobackup/aaa"}"#,
+        r#"{"errno":0,"isdir":1,"path":"/apps/autobackup/aaa(1)"}"#,
+        r#"{"errno":-8}"#,
+    ] {
+        let mut server = Server::new();
+        let dir = "/apps/autobackup/aaa";
+        let absent = directory_list(&mut server, dir, false, MISSING);
+        let parent = directory_list(&mut server, "/apps/autobackup", true, EMPTY_DIR);
+        let create = mkdir(&mut server, dir, response);
+        let conflict = directory_list(&mut server, dir, true, MISSING);
+        assert!(matches!(
+            client(&server).list_for_upload(TOKEN, dir, 0),
+            Err(Error::Protocol(_) | Error::Api { code: -8, .. })
+        ));
+        for request in [absent, parent, create] {
+            request.assert();
+        }
+        if response.contains("-8") {
+            conflict.assert();
+        }
+    }
+}
+
+#[test]
+fn config_prepares_the_exact_folder_and_reuses_it_on_subsequent_saves() {
+    let mut server = Server::new();
+    let client = client(&server);
+    let dir = "/apps/autobackup/aaa";
+    let requests = [
+        directory_list(&mut server, dir, true, MISSING),
+        directory_list(&mut server, "/apps/autobackup", true, EMPTY_DIR),
+        mkdir(
+            &mut server,
+            dir,
+            r#"{"errno":0,"isdir":1,"path":"/apps/autobackup/aaa"}"#,
+        ),
+        directory_list(&mut server, dir, true, EMPTY_DIR),
+    ];
+    for _ in 0..2 {
+        client
+            .ensure_backup_directory(TOKEN, "autobackup/aaa")
+            .unwrap();
+    }
+    for request in requests {
+        request.assert();
+    }
+}

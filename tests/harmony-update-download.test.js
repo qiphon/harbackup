@@ -135,3 +135,14 @@ it('rechecks the verified cache after a picker failure instead of downloading th
   expect(fetch).toHaveBeenCalledOnce()
   expect(check).toHaveBeenCalledTimes(2)
 })
+
+it('requests successful Actions runs for the installed version branch only',async()=>{
+  const {updates,fetch}=setup()
+  updates.version=()=>({version:'1.0.12',number:32})
+  fetch.mockResolvedValueOnce({statusCode:200,toString:()=>'{}'})
+  await updates.query('runs')
+  expect(fetch.mock.calls[0][0].url).toBe('https://api.github.com/repos/qiphon/harbackup/actions/workflows/harmony.yml/runs?branch=release-1.0.12&status=success&per_page=20')
+  updates.version=()=>({version:'1.0.12&branch=main',number:32})
+  await expect(updates.query('runs')).rejects.toThrow('version')
+  expect(fetch).toHaveBeenCalledOnce()
+})

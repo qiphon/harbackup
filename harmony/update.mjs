@@ -6,9 +6,10 @@ const validPackage = (size, digest) => integer(size) && size >= 4 && size <= 512
   /^sha256:[a-f0-9]{64}$/i.test(digest)
 
 function releaseChoice(data, installed) {
-  if (!data || data.draft || data.prerelease || data.target_commitish !== 'main') return
+  if (!data || data.draft || data.prerelease) return
   const tag = data.tag_name
   if (!/^v?\d+\.\d+\.\d+$/.test(tag)) return
+  if (!['main', 'release-' + tag.replace(/^v/, '')].includes(data.target_commitish)) return
   const current = installed.split('.').map(Number)
   const available = tag.replace(/^v/, '').split('.').map(Number)
   const index = available.findIndex((n, i) => n !== current[i])
@@ -30,7 +31,8 @@ function actionsChoice(runs, artifacts, installed) {
         !validPackage(item.size_in_bytes, item.digest) || origin?.repository_id !== repository ||
         origin.head_repository_id !== repository || !/^[a-f0-9]{40}$/.test(origin.head_sha)) continue
     const run = runs.find(r => r.id === origin.id && integer(r.id) && integer(r.run_number) &&
-      r.run_number > installed && r.path === workflow && r.head_branch === 'main' &&
+      r.run_number > Number(installed.number) && r.path === workflow && r.head_branch === installed.actionsBranch &&
+      (!origin.head_branch || origin.head_branch === r.head_branch) &&
       r.head_sha === origin.head_sha && ['push', 'workflow_dispatch'].includes(r.event) &&
       r.status === 'completed' && r.conclusion === 'success')
     if (run) choices.push({ number: run.run_number, id: item.id, digest: item.digest.slice(7).toLowerCase(),
@@ -46,7 +48,7 @@ export function createUpdates(native) {
   async function info() {
     const { version, number } = await native('updateVersion')
     if (!/^\d+\.\d+\.\d+$/.test(version) || !integer(number)) throw '无法读取当前版本。'
-    return { version, number: String(number), supported: true, actionsChannel: true, downloadOnly: true }
+    return { version, number: String(number), supported: true, actionsChannel: true, actionsBranch: 'release-' + version, downloadOnly: true }
   }
   async function query(mode) {
     const { status, body } = await native('updateQuery', { mode })
@@ -63,7 +65,7 @@ export function createUpdates(native) {
       const installed = await info()
       if (actions) {
         const [runs, files] = await Promise.all([query('runs'), query('artifacts')])
-        choice = actionsChoice(runs.workflow_runs, files.artifacts, Number(installed.number))
+        choice = actionsChoice(runs.workflow_runs, files.artifacts, installed)
       } else choice = releaseChoice(await query('release'), installed.version)
       if (!choice) return null
       const { name, tag, build, size } = choice

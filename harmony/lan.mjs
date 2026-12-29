@@ -1,9 +1,13 @@
+import { createLibrary, libraryCommands } from './lan-library.mjs'
+import { transferActivity } from './lan-activity.mjs'
 import { sendInput, cancelInput } from './lan-input.mjs'
 import { base64, createTransport, decode, encode, endpoint, token } from './lan-http.mjs'
 import { pairing, trusts, forget, validName, incoming, outgoing, openFrame, sealFrame } from './lan-pair.mjs'
-import { history, room, validFrame, imagePreview } from './lan-room.mjs'
+import { webConversation } from './lan-web.mjs'
+import { history, safeName, room, validFrame, imagePreview } from './lan-room.mjs'
 
-const commands=new Set(['mouse_send','mouse_cancel','lan_resume','set_lan_resume','lan_sharing_status','lan_sharing_start','lan_sharing_stop','lan_sharing_connect',
+const commands=new Set([...libraryCommands,'mouse_send','mouse_cancel','lan_resume','set_lan_resume','lan_sharing_status','lan_sharing_start','lan_sharing_stop','lan_sharing_connect',
+  'lan_web_messages','lan_web_begin','lan_web_append','lan_web_send',
   'lan_answer_pair','lan_sharing_disconnect','lan_sharing_clipboard','lan_sharing_files','lan_messages','lan_send_message',
   'disable_auto_pair','forget_lan_device','lan_status','lan_history','lan_download','lan_start','lan_stop','lan_image_preview',
   'peer_file_start','peer_file_chunk','peer_file_finish','browser_file_start','browser_file_chunk','browser_file_finish',
@@ -21,7 +25,7 @@ function log(peer,mine,text,file_bytes,id) {
   peer.history.push({timestamp:Date.now(),mine,text,file_bytes,...(mine?{sent_id:id}:{file_id:id})})
 }
 
-export function createLan(native,storage,devices,name){
+export function createLan(native,storage,devices,name,background){
   const call=(op,params)=>native('lan',{op,...params})
   let current,starting=false,serial=0
   async function adapters(){
@@ -60,6 +64,7 @@ export function createLan(native,storage,devices,name){
     s.peers.delete(p.link)
     revoke(s,p.grant)
     s.room.cancel(p)
+    s.library.drop(p)
     if(s.screen?.peer===p) s.screen=undefined
     if(pause&&p.trustId) s.paused.add(p.trustId)
   }
@@ -89,12 +94,13 @@ export function createLan(native,storage,devices,name){
     if(!s.alive) throw 410
     if(!s.enabled) return s.room.route(req)
     if(method==='POST'&&['/pair','/pair/request','/pair/resume'].includes(path)) return s.pair.proposal(req)
-    const route=/^\/([a-f0-9]{32})\/(peer|session|clipboard|message|screen)$/.exec(path)
+    const route=/^\/([a-f0-9]{32})\/(peer|session|clipboard|message|screen|library)$/.exec(path)
     if(!route) return s.room.route(req)
     const [,grant,op]=route
     if(op==='peer'&&method==='POST') return s.pair.register(req,grant)
     const p=find(s,grant,ip)
     switch(method+' '+op){
+      case 'POST library': return s.library.serve(p,body)
       case 'GET session': break
       case 'DELETE session': drop(s,p,true); break
       case 'POST message': log(p,false,incoming(p,body)); break
@@ -190,6 +196,7 @@ export function createLan(native,storage,devices,name){
   function update(s){
     if(!s.alive) return
     if(s.receive&&!s.room.temporaryLink()){
+      s.receive.web.close()
       revoke(s,s.receive.grant)
       s.receive=undefined
       if(!s.enabled) {void stop().catch(()=>{});return}
@@ -226,7 +233,9 @@ export function createLan(native,storage,devices,name){
         code,direct,pin:token().slice(0,12),nearby:new Map(),peers:new Map(),clipboard:null,
         paused,dialing:new Set(),tick:0,nextReply:0,broadcast:broadcast(ip,adapter.prefix),
         packet:encode(JSON.stringify({protocol,name:username,port}))}
+      s.activity=transferActivity(background)
       s.transport=createTransport(call,r=>route(s,r),r=>s.room.receive(r),(ip,data)=>receiveBeacon(s,ip,data))
+      s.library=createLibrary(s,call,storage)
       s.room=room(s,call,storage,s.transport,(grant,ip)=>find(s,grant,ip),log)
       s.pair=pairing(call,storage,s,s.transport.request,p=>remember(s,p))
       if(enabled) {
@@ -251,10 +260,12 @@ export function createLan(native,storage,devices,name){
       s.alive=false
       clearInterval(s.timer)
       s.decide?.(false,false)
+      s.receive?.web.close()
       s.room.cancel()
       s.transport.stop()
-      for (const p of s.peers.values()) cancelInput(p)
+      for (const p of s.peers.values()) { cancelInput(p); s.library.drop(p) }
       s.peers.clear()
+      await s.activity.stop()
     }
     await call('stop')
   }
@@ -304,18 +315,24 @@ export function createLan(native,storage,devices,name){
         if(command==='forget_lan_device') storage.setItem('lan.known',JSON.stringify(devices().filter(
           d=>d.name!==a.device.name||d.ip!==a.device.ip)))
         return
+      case 'lan_web_messages': case 'lan_web_send': case 'lan_web_begin': case 'lan_web_append':
+        if(!s?.room.temporaryLink()||a.link!=='http://'+s.address+'/'+s.receive.grant) throw '网页分享链接已失效'
+        return s.receive.web.command(command,command==='lan_web_begin'?{...a,name:safeName(a.name)}:a)
       case 'lan_status': return s?.room.temporaryLink()?'http://'+s.address+'/'+s.receive.grant:null
       case 'lan_start': {
         const receiver=s||await start(false,name())
         const grant=token(),until=Date.now()+900000
         revoke(receiver,receiver.receive?.grant)
-        receiver.receive={grant,until}
+        receiver.receive?.web.close()
+        const web=webConversation(call,()=>receiver.alive&&receiver.room.temporaryLink()===grant)
+        receiver.receive={grant,until,web}
         if(receiver.direct){
           try{
             await call('grant',{id:grant,ip:'',until})
             if(!receiver.alive||receiver.receive?.grant!==grant) throw '接收已关闭'
           }catch(error){
             if(receiver.receive?.grant===grant){
+              web.close()
               receiver.receive=undefined
               if(!receiver.enabled&&receiver.alive) await stop()
             }
@@ -326,6 +343,7 @@ export function createLan(native,storage,devices,name){
       }
       case 'lan_stop':
         if(s){
+          s.receive?.web.close()
           revoke(s,s.receive?.grant)
           s.receive=undefined
           if(!s.enabled) await stop()
@@ -335,6 +353,7 @@ export function createLan(native,storage,devices,name){
     if(!s?.enabled) throw '请先开启共享'
     const peer=s.peers.get(a.link)
     if(a.link!==undefined&&!peer) throw '设备已断开'
+    if(libraryCommands.has(command)) return s.library.invoke(command,peer,a,options)
     switch(command){
       case 'mouse_send': return sendInput(s,peer,a)
       case 'mouse_cancel': return cancelInput(peer)

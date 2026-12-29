@@ -7,7 +7,10 @@ pub(super) fn artifact_name(package: &str) -> Option<&str> {
     match package {
         MAC => Some("autobackup-macos-universal"),
         WINDOWS => Some("autobackup-windows-x64"),
-        _ => package.strip_suffix(".apk"),
+        "autobackup-android-arm64-debug.apk" | "autobackup-android-arm64-preview.apk" => {
+            package.strip_suffix(".apk")
+        }
+        _ => None,
     }
 }
 
@@ -128,6 +131,8 @@ pub(super) fn select(
             if origin.repository_id != 1491494118
                 || origin.head_repository_id != origin.repository_id
                 || origin.id <= installed
+                || origin.head_sha.len() != 40
+                || !origin.head_sha.bytes().all(|b| b.is_ascii_hexdigit())
                 || a.id == 0
                 || a.expired
                 || a.name != name
@@ -138,6 +143,7 @@ pub(super) fn select(
             let run = runs.workflow_runs.iter().find(|r| {
                 r.id == origin.id
                     && r.head_sha == origin.head_sha
+                    && r.run_number > 0
                     && r.head_branch.as_deref() == Some(branch)
                     && matches!(r.event.as_str(), "push" | "workflow_dispatch")
                     && r.path == ".github/workflows/ci.yml"
@@ -152,7 +158,7 @@ pub(super) fn select(
                 build: run.id,
                 number: run.run_number,
                 size: a.size_in_bytes,
-                digest: digest.to_owned(),
+                digest: digest.to_ascii_lowercase(),
             })
         })
         .max_by_key(|item| (item.build, item.id)))
@@ -203,7 +209,60 @@ fn web_artifact(html: &str, name: &str) -> Result<Option<(u64, String)>, String>
             })
             .filter(|hash| hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
             .ok_or("产物 SHA-256 缺失或无效")?;
-        return Ok(Some((id, digest.to_owned())));
+        return Ok(Some((id, digest.to_ascii_lowercase())));
+    }
+    Ok(None)
+}
+
+// GitHub shows only the latest attempt on the run page. A partial rerun may
+// leave the installation package on an earlier attempt of this same run.
+fn web_run_artifact(
+    path: &str,
+    commit: &str,
+    name: &str,
+    get: &impl Fn(&str) -> Result<Vec<u8>, String>,
+) -> Result<Option<(u64, String)>, String> {
+    const INVALID: &str = "无法验证 GitHub Actions 构建页面";
+    let page = get(&format!("https://github.com{path}"))?;
+    let html = std::str::from_utf8(&page).map_err(|_| INVALID)?;
+    let revision = format!(r#"href="{commit}""#);
+    let artifacts = format!(r#"data-url="{path}/artifacts_partial""#);
+    if !html.contains(&revision) || !html.contains(&format!(r#"data-url="{path}/summary_partial""#))
+    {
+        return Err(INVALID.into());
+    }
+    if let Some((_, table)) = html.split_once(&artifacts)
+        && let Some(found) = web_artifact(table, name)?
+    {
+        return Ok(Some(found));
+    }
+    let Some((_, navigation)) =
+        html.split_once(&format!(r#"src="{path}/navigation_partial?attempt="#))
+    else {
+        return Ok(None);
+    };
+    let attempt = navigation
+        .split(['&', '"'])
+        .next()
+        .and_then(|s| s.parse::<u64>().ok())
+        .filter(|&n| n > 0)
+        .ok_or(INVALID)?;
+    for previous in (1..attempt).rev().take(2) {
+        let attempt_path = format!("{path}/attempts/{previous}");
+        let page = get(&format!("https://github.com{attempt_path}"))?;
+        let html = std::str::from_utf8(&page).map_err(|_| INVALID)?;
+        if !html.contains(&revision)
+            || !html.contains(&format!(r#""summaryHref":"{attempt_path}""#))
+        {
+            return Err(INVALID.into());
+        }
+        let (_, table) = html.split_once(&artifacts).ok_or(INVALID)?;
+        if let Some(found) = web_artifact(table, name)? {
+            return Ok(Some(found));
+        }
+    }
+    if attempt > 3 {
+        return Err("构建已多次重跑，请在 GitHub API 限流解除后重试".into());
     }
     Ok(None)
 }
@@ -267,16 +326,7 @@ pub(super) fn web_lookup(
     candidates.sort_unstable_by_key(|c| std::cmp::Reverse(c.0));
     for &(build, number, commit) in candidates.iter().take(3) {
         let path = format!("/qiphon/autobackup/actions/runs/{build}");
-        let page = get(&format!("https://github.com{path}"))?;
-        let html = std::str::from_utf8(&page).map_err(|_| INVALID)?;
-        if !html.contains(&format!("href=\"{commit}\""))
-            || !html.contains(&format!("data-url=\"{path}/summary_partial\""))
-        {
-            return Err(INVALID.into());
-        }
-        if let Some((_, table)) = html.split_once(&format!("data-url=\"{path}/artifacts_partial\""))
-            && let Some((id, digest)) = web_artifact(table, name)?
-        {
+        if let Some((id, digest)) = web_run_artifact(&path, commit, name, &get)? {
             return Ok(Some(Choice {
                 id,
                 build,
@@ -287,7 +337,7 @@ pub(super) fn web_lookup(
         }
     }
     if candidates.len() > 3 {
-        return Err("近期构建中未找到匹配的 Android 产物，请稍后再试".into());
+        return Err("近期构建中未找到匹配的 Actions 产物，请稍后再试".into());
     }
     Ok(None)
 }
@@ -382,12 +432,38 @@ mod tests {
         assert!(archive_size(200, None, Some(536870913)).is_err());
         assert_eq!(archive_size(200, None, Some(1234)), Ok(1234));
     }
+
+    #[test]
+    fn partial_rerun_keeps_the_other_platforms_from_the_same_commit() {
+        let path = "/qiphon/autobackup/actions/runs/110";
+        let commit = format!("/qiphon/autobackup/commit/{}", "a".repeat(40));
+        let hash = "b".repeat(64);
+        let check = |old_commit: &str, old_path: &str, attempt: u64| {
+            web_run_artifact(path, &commit, "windows", &|url| {
+                if url == format!("https://github.com{path}") {
+                    return Ok(format!(r#"<a href="{commit}"></a><div data-url="{path}/summary_partial"></div>
+                        <include-fragment src="{path}/navigation_partial?attempt={attempt}&amp;selected_tab=summary">
+                        <div data-url="{path}/artifacts_partial">
+                        <tr data-artifact-id="4"><span>mac</span></tr></div>"#).into_bytes());
+                }
+                assert_eq!(url, format!("https://github.com{path}/attempts/1"));
+                Ok(format!(r#"<a href="{old_commit}"></a><script>"summaryHref":"{path}/attempts/1"</script>
+                    <div data-url="{old_path}/artifacts_partial">
+                    <tr data-artifact-id="3"><span>windows</span><code id="artifact-3-hash">sha256:{hash}</code></tr></div>"#).into_bytes())
+            })
+        };
+        assert_eq!(check(&commit, path, 2).unwrap(), Some((3, hash.clone())));
+        assert!(check("/wrong-commit", path, 2).is_err());
+        assert!(check(&commit, "/another-run", 2).is_err());
+        assert!(check(&commit, path, 0).is_err());
+    }
+
     #[test]
     fn filters_origin_channel_and_integrity() {
-        let run = json!({"id":110,"head_sha":"abc","run_number":7,"event":"push","path":".github/workflows/ci.yml","head_branch":"feat/x","conclusion":"failure"});
+        let run = json!({"id":110,"head_sha":"a".repeat(40),"run_number":7,"event":"push","path":".github/workflows/ci.yml","head_branch":"feat/x","conclusion":"failure"});
         let artifact = json!({"id":888,"name":"preview","size_in_bytes":1234,"expired":false,
             "digest":format!("sha256:{}", "a".repeat(64)),
-            "workflow_run":{"id":110,"repository_id":1491494118,"head_repository_id":1491494118,"head_sha":"abc"}});
+            "workflow_run":{"id":110,"repository_id":1491494118,"head_repository_id":1491494118,"head_sha":"a".repeat(40)}});
         let check = |r: &serde_json::Value, a: &serde_json::Value, installed| {
             select(
                 json!({"workflow_runs":[r]}).to_string().as_bytes(),

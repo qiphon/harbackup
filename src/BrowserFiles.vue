@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { androidPicker, androidSender, pickDocuments, previews, photo, type Choice } from "./androidLan";
 import LanPhoto from "./LanPhoto.vue";
 import { onUnmounted, ref } from "vue";
 import { FileUp, Send } from "@lucide/vue";
@@ -8,13 +9,25 @@ import { readChunk } from "./operationLog";
 const props = defineProps<{ code: string; disabled: boolean }>();
 const emit = defineEmits<{ published: [id:string, file:File] }>();
 const picker = ref<HTMLInputElement>();
-const files = ref<File[]>([]);
+const files = ref<Choice[]>([]);
 const sending = ref(false);
 const status = ref("");
 const error = ref("");
 let cancelled = false;
 const chunkSize = 256 * 1024;
 
+const nativeSender = androidSender();
+async function choose() {
+  if (!androidPicker) { picker.value?.click(); return; }
+  error.value = status.value = "";
+  try {
+    const picked = await pickDocuments();
+    if (picked.length) {
+      files.value = picked;
+      void previews(files.value);
+    }
+  } catch (e) { error.value = String(e); }
+}
 function select(event: Event) {
   const input = event.target as HTMLInputElement;
   files.value = Array.from(input.files ?? []);
@@ -22,6 +35,7 @@ function select(event: Event) {
   status.value = error.value = "";
 }
 function cancel() {
+  nativeSender.cancel();
   cancelled = true;
   files.value = [];
   error.value = "";
@@ -40,6 +54,18 @@ async function send() {
     while (files.value.length && !cancelled) {
       const file = files.value[0];
       status.value = "准备中 " + (sent + 1) + "/" + total;
+      if ("id" in file) {
+        const items = files.value.filter(item => "id" in item);
+        await nativeSender.send("room", props.code, items, ({ bytes, index, sent: id }) => {
+          const item = items[index];
+          status.value = "准备中 " + (index + 1) + "/" + total + " · " + Math.round(100 * bytes / (item.size || 1)) + "%";
+          if (!id) return;
+          sent++;
+          if (item.preview) emit("published", id, item.preview);
+          files.value = files.value.filter(row => row !== item);
+        });
+        continue;
+      }
       const id = await invoke<string>("browser_file_start", {code:props.code, name:file.name, size:file.size});
       try {
         for (let offset = 0; offset < file.size && !cancelled; offset += chunkSize) {
@@ -77,7 +103,7 @@ async function send() {
   <section aria-label="发送文件到网页">
     <input ref="picker" hidden type="file" multiple @change="select" />
     <div class="actions">
-      <button type="button" :disabled="disabled || sending" @click="picker?.click()">
+      <button type="button" :disabled="disabled || sending" @click="choose()">
         <FileUp :size="16" />{{ files.length ? "重新选择" : "选择文件发到网页" }}
       </button>
       <template v-if="files.length">
@@ -88,7 +114,7 @@ async function send() {
       </template>
     </div>
     <div v-if="files.length" class="previews">
-      <LanPhoto v-for="(file,i) in files" :key="i" :name="file.name" :bytes="file.size" :source="file" compact />
+      <LanPhoto v-for="(file,i) in files" :key="i" :name="file.name" :bytes="file.size" :source="photo(file)" compact />
     </div>
     <small v-if="files.length">{{ files[0].name }} · 共 {{ files.length }} 个文件，持本次访问码的所有人均可下载。</small>
     <p v-if="status" role="status">{{ status }}</p>

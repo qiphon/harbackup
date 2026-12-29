@@ -2,7 +2,7 @@
 import FeaturePanel from "./FeaturePanel.vue";
 import { invoke } from "./diagnostics";
 import { computed, onMounted, onUnmounted, ref } from "vue";
-import { ArrowUpRight, Folder, Image, ShieldCheck, Settings, BatteryCharging, MousePointer2, Wallpaper } from "@lucide/vue";
+import { ArrowUpRight, Folder, Image, ShieldCheck, Settings, BatteryCharging, Bell, MousePointer2, Wallpaper } from "@lucide/vue";
 
 const props = defineProps<{
   pickerAccess?: boolean;
@@ -13,6 +13,8 @@ const emit = defineEmits<{ manage: [source: "media" | "folder"]; connect: [] }>(
 type MediaStatus = "prompt" | "denied" | "limited" | "granted" | "restricted";
 type BackgroundStatus = "available" | "disabled" | "restricted" | "system_managed";
 const specialAccess = [
+  { key: "notifications", title: "传输通知", icon: Bell, action: "request_notifications",
+    detail: "锁屏时查看进度、速度或停止正在进行的传输。" },
   { key: "battery", title: "后台运行", icon: BatteryCharging, action: "request_background",
     detail: "允许忽略电池优化，减少后台任务中断。" },
   { key: "overlay", title: "显示指针", icon: MousePointer2, action: "request_overlay",
@@ -21,7 +23,7 @@ const specialAccess = [
     detail: "可选。将允许访问共享存储中的所有文件，范围不限于壁纸。授权不会自动发送文件。" },
 ] as const;
 type Access = typeof specialAccess[number];
-type Snapshot = { media: MediaStatus; background: BackgroundStatus } & Partial<Record<Access["key"], boolean>>;
+type Snapshot = { transferHistory?: string; media: MediaStatus; background: BackgroundStatus } & Partial<Record<Access["key"], boolean>>;
 
 const state = ref<Snapshot | null>(null);
 const working = ref(false);
@@ -153,6 +155,7 @@ onUnmounted(() => {
           打开设置<ArrowUpRight :size="14" aria-hidden="true" />
         </button>
       </div>
+      <p v-if="state.transferHistory" class="permission-hint">后台运行记录 · {{ state.transferHistory }}</p>
       <p class="permission-hint">可稍后设置，百度账号授权可以先完成。</p>
       <p v-if="error" class="permission-error" role="alert">{{ error }}</p>
     </div>

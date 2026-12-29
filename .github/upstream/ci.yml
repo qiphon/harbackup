@@ -106,18 +106,17 @@ jobs:
       - name: Build Android packages with limited dependency retries
         env:
           KEY_PASSWORD: ${{ github.event_name != 'pull_request' && secrets.KEY_PASSWORD || '' }}
-        run: |
-          set -euo pipefail
-          for attempt in 1 2 3; do
-            if npm run tauri android build -- --debug --apk --aab --target aarch64 2>&1 | tee "$RUNNER_TEMP/android-build.log"; then
-              break
-            fi
-            if [[ "$attempt" == 3 ]] || ! grep -Eq 'Received status code (429|502|503|504)|Read timed out' "$RUNNER_TEMP/android-build.log"; then
-              exit 1
-            fi
-            sleep "$((attempt * 30))"
-          done
+        run: bash .github/scripts/retry-android-dependencies.sh npm run tauri android build -- --debug --apk --aab --target aarch64
       - run: bash .github/scripts/verify-android.sh com.qiphon.autobackup
+      # Gradle also configures :app. Neither step needs APK signing credentials.
+      - name: Prepare Robolectric Android 14 SDK
+        working-directory: src-tauri/gen/android
+        run: |
+          env -u AUTOBACKUP_SIGNER bash "$GITHUB_WORKSPACE/.github/scripts/retry-android-dependencies.sh" \
+            bash gradlew :tauri-plugin-autobackup-permissions:prepareRobolectricSdk
+      - name: Test Android transfers, keyboard and pointer controls
+        working-directory: src-tauri/gen/android
+        run: env -u AUTOBACKUP_SIGNER bash gradlew :tauri-plugin-autobackup-permissions:testDebugUnitTest
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: autobackup-android-arm64-debug

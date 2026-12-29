@@ -337,6 +337,43 @@ it("配置上传失败后可修改目录重试", async () => {
   expect(view.text()).toContain("/apps/demo/config.json");
 });
 
+it("多级网盘目录在配置、文件查重、上传、后台相册和恢复中保持一致", async () => {
+  responses.baidu_auth_status = connected;
+  responses.media_backup = {mode:"images", message:""};
+  const folder = "autobackup/aaa/家庭 照片";
+  responses.backup_configuration = `/apps/${folder}/config.json`;
+  const view = await render(App);
+  const input = view.get("#connected-backup-folder");
+  await input.setValue(folder);
+  await input.element.form.dispatchEvent(new Event("submit", { cancelable: true }));
+  await flushPromises();
+  expect(localStorage.getItem("autobackup.baidu-app-folder")).toBe(folder);
+  expect(invoke).toHaveBeenCalledWith("backup_configuration", {folder, bookmarks:[]});
+  expect(invoke).toHaveBeenCalledWith("media_backup", {folder, mode:"destination"});
+  responses.select_backup_sources = {items:[{index:5,name:"a.jpg"}]};
+  await click(view, "上传单个文件");
+  expect(invoke).toHaveBeenCalledWith("list_file_backups", {folder, offset:0, forUpload:true});
+  expect(invoke).toHaveBeenCalledWith("upload_backup_file", {folder, index:5, name:"a.jpg"});
+  invoke.mockClear();
+  await click(view, "从百度网盘恢复");
+  expect(invoke).toHaveBeenCalledWith("list_file_backups", {folder, offset:0});
+});
+
+it("无效子目录不会替换保存的目录或重设后台备份", async () => {
+  responses.baidu_auth_status = connected;
+  const view = await render(App);
+  const input = view.get("#connected-backup-folder");
+  invoke.mockClear();
+  for (const bad of ["/apps/other", "app/../other", "app//dir", "app/.", "app/", "app\\dir"]) {
+    await input.setValue(bad);
+    await input.element.form.dispatchEvent(new Event("submit", { cancelable: true }));
+    await flushPromises();
+    expect(view.text()).toContain("请输入有效的网盘备份目录");
+  }
+  expect(localStorage.getItem("autobackup.baidu-app-folder")).toBeNull();
+  expect(invoke.mock.calls.filter(([cmd]) => ["backup_configuration","media_backup"].includes(cmd))).toEqual([]);
+});
+
 it("取消文件选择不会自动上传", async () => {
   responses.select_backup_sources = { cancelled: true };
   const view = await render(Files);
@@ -1074,9 +1111,9 @@ it("网盘未连接时导入书签提示先授权", async () => {
   expect(invoke).not.toHaveBeenCalledWith("list_file_backups",expect.anything());
 });
 
-it("视频优先使用 liberika，解码失败释放内核并复用原播放链接", async () => {
+it("MKV 视频优先使用 liberika，解码失败释放内核并复用原播放链接", async () => {
   const player = Object.assign(new EventTarget(), {
-    open: vi.fn(async () => ({duration: 90})), setRate: vi.fn(async () => {}),
+    open: vi.fn(async () => ({duration: 90})), setRate: vi.fn(async () => {}), seek: vi.fn(async () => {}),
     play: vi.fn(async () => {}), destroy: vi.fn(async () => {}), currentTime: 12,
   });
   for (const api of ["VideoDecoder", "AudioDecoder", "OffscreenCanvas"]) vi.stubGlobal(api, class {});
@@ -1091,7 +1128,14 @@ it("视频优先使用 liberika，解码失败释放内核并复用原播放链�
     await vi.waitFor(() => expect(player.play).toHaveBeenCalled());
     expect(player.open).toHaveBeenCalledWith(responses.drive_preview.url);
     expect(view.find("video").exists()).toBe(false);
+    const slider = view.get('[aria-label="播放进度"]');
+    slider.element.value = "67";
+    await slider.trigger("input");
     player.dispatchEvent(new Event("timeupdate"));
+    await flushPromises();
+    expect(slider.element.valueAsNumber).toBe(67);
+    await slider.trigger("change");
+    expect(player.seek).toHaveBeenCalledWith(67);
     player.dispatchEvent(new Event("error"));
     await flushPromises();
     expect(player.destroy).toHaveBeenCalledTimes(1);
@@ -1702,30 +1746,34 @@ it("关闭长时间加载的 liberika 释放流，迟到的初始化结果不会
   }
 });
 
-it("视频缓存完成前不启动播放器，关闭时取消并忽略迟到的结果", async () => {
-  let finish;
-  responses.drive_cache_video = ({ progress }) => new Promise(resolve => {
-    progress.onmessage([512, 1024]);
-    finish = resolve;
-  });
+it("取得网盘链接后立即播放，关闭和切换后忽略上一段的缓存回调", async () => {
   const view = await androidVideo();
-  expect(view.text()).toContain("正在缓存视频 · 50%");
-  expect(view.find("video,canvas").exists()).toBe(false);
+  expect(view.get("video").attributes("src")).toBe(responses.drive_preview.url);
+  const old = cacheProgress();
   await click(view, "关闭预览");
   expect(invoke).toHaveBeenCalledWith("drive_close", { ticket:"movie" });
-  finish();
+  responses.drive_preview = { ticket:"next", url:"http://127.0.0.1:49153/next", native_video:true };
+  await view.get("[data-entry]").trigger("click");
   await flushPromises();
-  expect(view.find("video,canvas").exists()).toBe(false);
+  cacheProgress().onmessage([300, 800]);
+  old.onmessage([512, 1024]);
+  old.onmessage(null);
+  await flushPromises();
+  expect(view.get("video").attributes("src")).toBe(responses.drive_preview.url);
+  expect(view.text()).toContain("后台缓存 300 B / 800 B");
 });
 
-it("视频缓存失败可重试，成功后才播放", async () => {
-  responses.drive_cache_video = () => Promise.reject("视频缓存失败");
+it("临时文件写入失败时继续播放，保留播放位置和链接", async () => {
   const view = await androidVideo();
-  expect(view.text()).toContain("视频缓存失败");
-  expect(view.find("video,canvas").exists()).toBe(false);
-  responses.drive_cache_video = () => Promise.resolve();
-  await click(view, "重试播放");
-  expect(view.find("video,canvas").exists()).toBe(true);
+  const video = view.get("video").element;
+  video.currentTime = 13;
+  cacheProgress().onmessage(null);
+  await flushPromises();
+  expect(view.text()).not.toContain("后台缓存");
+  expect(view.text()).not.toContain("重试播放");
+  expect(view.get("video").element).toBe(video);
+  expect(video.currentTime).toBe(13);
+  expect(invoke).not.toHaveBeenCalledWith("drive_close", expect.anything());
 });
 
 it("浏览器 UA 在手机、电脑、手动输入与系统默认间切换并保留选择", async () => {
@@ -1762,18 +1810,15 @@ it("自定义 UA 拒绝空值、换行、非 ASCII 和超长输入", async () =>
   }
 });
 
-it("视频可提前播放，后台缓存完成后保持同一播放器和进度", async () => {
-  let finish;
-  responses.drive_cache_video = ({ progress }) => new Promise(resolve => {
-    progress.onmessage([256000, 1000000]);
-    finish = resolve;
-  });
+it("视频自动边缓存边播放，后台缓存完成后保持同一播放器和进度", async () => {
   const view = await androidVideo();
-  await click(view, "边缓存边播放");
+  const progress = cacheProgress();
+  progress.onmessage([256000, 1000000]);
+  await flushPromises();
   const video = view.get("video").element;
   video.currentTime = 12;
   expect(view.text()).toContain("后台缓存");
-  finish();
+  progress.onmessage([1000000, 1000000]);
   await flushPromises();
   expect(view.text()).not.toContain("后台缓存");
   expect(view.get("video").element).toBe(video);
@@ -2027,4 +2072,223 @@ it("Actions 检查失败时清除旧版提示，不能误装 Release", async () 
   expect(view.text()).toContain("Actions 请求限流");
   expect(view.text()).not.toContain("下载并升级");
   expect(view.get("#update-channel").element.value).toBe("actions");
+});
+
+it("不支持 Actions 的平台即使有旧偏好也仅检查 Release", async () => {
+  localStorage.setItem("autobackup.update-channel", "actions");
+  responses.update_info = { version:"1", supported:true };
+  const view = mount(Update, {props:{expanded:true}});
+  await flushPromises();
+  expect(view.find("#update-channel").exists()).toBe(false);
+  expect(invoke.mock.calls.filter(([cmd]) => cmd === "check_update")).toEqual([["check_update"]]);
+});
+
+it("关闭设置重启时也按已选 Actions 通道检查，下载前必须确认", async () => {
+  localStorage.setItem("autobackup.update-channel", "actions");
+  responses.update_info = {version:"1",supported:true,actionsChannel:true};
+  responses.check_update = args => args?.actions ? {tag:"Actions #183",build:"52111116162",size:500} : null;
+  const view = await render(Update);
+  expect(invoke.mock.calls.filter(([cmd]) => cmd === "check_update")).toEqual([["check_update", {actions:true}]]);
+  expect(view.text()).toContain("Actions #183");
+  await click(view, "稍后");
+  expect(invoke).not.toHaveBeenCalledWith("install_update",expect.anything());
+});
+
+it("切换通道时清除旧安装按钮并锁定选择，记忆失败时仍可使用本次选择", async () => {
+  responses.update_info = { version:"1", supported:true, actionsChannel:true };
+  let finish;
+  responses.check_update = args => args?.actions
+    ? new Promise(resolve => { finish=resolve; }) : {tag:"v1",build:"120",size:123};
+  const view = mount(Update,{props:{expanded:true}});
+  await flushPromises();
+  const storage = vi.spyOn(Storage.prototype,"setItem").mockImplementation(() => { throw Error("storage"); });
+  try {
+    await view.get("#update-channel").setValue("actions");
+    expect(view.get("#update-channel").element.disabled).toBe(true);
+    expect(view.text()).not.toContain("下载并升级");
+    expect(view.text()).toContain("仅本次生效");
+    finish({tag:"Actions #121",build:"121",size:321});
+    await flushPromises();
+    expect(view.get("#update-channel").element.disabled).toBe(false);
+    expect(view.text()).toContain("Actions #121");
+  } finally { storage.mockRestore(); }
+});
+
+it("恢复 Actions 整包下载时不显示增量复用率，重置后可切换通道", async () => {
+  vi.useFakeTimers({ toFake:["setInterval","clearInterval"] });
+  localStorage.setItem("autobackup.update-channel","actions");
+  responses.update_info = { version:"1", supported:true, actionsChannel:true, canReset:true };
+  responses.check_update = { tag:"Actions #124", build:"124", size:2048, downloaded:1024, phase:"running" };
+  responses.update_progress = {phase:"running",downloaded:1100,active:1,route:"nightly.link",reused:0};
+  const view = mount(Update,{props:{expanded:true}});
+  await flushPromises();
+  await vi.advanceTimersByTimeAsync(800);
+  expect(view.text()).toContain("nightly.link");
+  expect(view.text()).not.toContain("复用率");
+  expect(view.get("#update-channel").element.disabled).toBe(true);
+  await click(view,"重置升级");
+  expect(view.get("#update-channel").element.disabled).toBe(false);
+});
+
+it("沿用旧版首页，浏览器工具中更改首页后仍能返回原网页", async () => {
+  const old = "http://example.org:8080/start?q=1#intro";
+  localStorage.setItem("browser.homepage.v1", old);
+  const view = await render(Browser);
+  await view.vm.openWindow();
+  expect(invoke).toHaveBeenCalledWith("open_browser", {address:old});
+  const current = "https://example.org/article";
+  view.vm.showTools(current);
+  await view.get("#browser-address").setValue("example.net:8443/start");
+  await click(view, "设为首页");
+  expect(localStorage.getItem("browser.homepage.v1")).toBe("https://example.net:8443/start");
+  await click(view, "应用设置并返回网页");
+  expect(invoke).toHaveBeenCalledWith("open_browser", {address:current, resume:true});
+  await click(view, "打开首页");
+  expect(invoke).toHaveBeenCalledWith("open_browser", {address:"https://example.net:8443/start"});
+});
+
+it("损坏的本机首页回退到百度，保存失败时保留已生效的首页", async () => {
+  localStorage.setItem("browser.homepage.v1", "javascript:alert(1)");
+  const view = await render(Browser);
+  await view.vm.openWindow();
+  expect(view.get("#browser-address").element.value).toBe("https://www.baidu.com/");
+  const storage = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => { throw Error("full"); });
+  try {
+    await view.get("#browser-address").setValue("example.org");
+    await click(view, "设为首页");
+    expect(view.text()).toContain("无法保存首页");
+    await click(view, "打开首页");
+    expect(view.get("#browser-address").element.value).toBe("https://www.baidu.com/");
+  } finally { storage.mockRestore(); }
+});
+
+it("系统返回先退出视频全屏并保留当前页面", async () => {
+  const view = await render(App);
+  await click(view,"设置");
+  const exit = vi.fn().mockResolvedValue(undefined);
+  Object.defineProperty(document,"fullscreenElement",{configurable:true,value:document.createElement("video")});
+  document.exitFullscreen = exit;
+  try {
+    expect(window.dispatchEvent(new Event("autobackup-back",{cancelable:true}))).toBe(false);
+    await flushPromises();
+    expect(exit).toHaveBeenCalledOnce();
+    expect(view.find("#update-settings").exists()).toBe(true);
+  } finally {
+    delete document.fullscreenElement;
+    delete document.exitFullscreen;
+  }
+});
+
+function cacheProgress() {
+  return invoke.mock.calls.filter(([op]) => op === "drive_preview").at(-1)[1].progress;
+}
+
+it("WebView 支持 H.264 时直接播放 MP4，解码失败后用原链接切到 liberika 并保留位置", async () => {
+  const player = Object.assign(new EventTarget(), {
+    open: vi.fn(async () => ({duration: 90})), seek: vi.fn(async () => {}),
+    play: vi.fn(async () => {}), destroy: vi.fn(async () => {}),
+  });
+  const canPlay = vi.spyOn(HTMLMediaElement.prototype, "canPlayType").mockReturnValue("probably");
+  vi.stubGlobal("OffscreenCanvas", class {});
+  vi.doMock("@aimessoft/liberika-web", () => ({ Player: { create: async () => player } }));
+  try {
+    const view = await androidVideo();
+    const video = view.get("video").element;
+    expect(player.open).not.toHaveBeenCalled();
+    video.currentTime = 7;
+    Object.defineProperty(video, "error", { value: { code: 3 } });
+    await view.get("video").trigger("error");
+    await vi.waitFor(() => expect(player.play).toHaveBeenCalled());
+    expect(player.open).toHaveBeenCalledWith(responses.drive_preview.url);
+    expect(player.seek).toHaveBeenCalledWith(7);
+    expect(invoke.mock.calls.filter(([op]) => op === "drive_preview")).toHaveLength(1);
+    expect(invoke).not.toHaveBeenCalledWith("drive_close", expect.anything());
+  } finally {
+    canPlay.mockRestore();
+    vi.doUnmock("@aimessoft/liberika-web");
+    vi.unstubAllGlobals();
+  }
+});
+
+it("Android 读取视频流失败时跳过无效的软件解码重试", async () => {
+  const player = Object.assign(new EventTarget(), {
+    open: vi.fn(async () => { throw new Error("HTTP range unavailable"); }),
+    destroy: vi.fn(async () => {}),
+  });
+  const create = vi.fn(async () => player);
+  vi.stubGlobal("OffscreenCanvas", class {});
+  vi.doMock("@aimessoft/liberika-web", () => ({ Player: { create } }));
+  try {
+    const view = await androidVideo();
+    await vi.waitFor(() => expect(view.find("video").exists()).toBe(true));
+    expect(view.get("video").attributes("src")).toBe(responses.drive_preview.url);
+    expect(create).toHaveBeenCalledTimes(1);
+    expect(invoke.mock.calls.filter(([op]) => op === "drive_preview")).toHaveLength(1);
+  } finally {
+    vi.doUnmock("@aimessoft/liberika-web");
+    vi.unstubAllGlobals();
+  }
+});
+
+it("网页分享按序获取对话，聊天和剪贴板使用独立类型，停止后清空", async () => {
+  responses.lan_status = peer.link;
+  responses.lan_web_messages = ({ after }) => ({ connected: true, messages: after ? [] : [
+    { seq: 1, from: "web", kind: "clipboard", text: "<b>收到</b>" },
+    { seq: 2, from: "web", kind: "file", text: "照片.jpg", id: "webfile" },
+  ] });
+  const view = await render(Lan);
+  const panel = view.get(".web-share");
+  expect(panel.text()).toContain("网页已连接");
+  expect(panel.get('[aria-label="网页分享二维码"]').exists()).toBe(true);
+  expect(panel.get('[role="log"]').text()).toContain("<b>收到</b>");
+  expect(panel.find("b").exists()).toBe(false);
+  await click(panel, "下载文件");
+  expect(invoke).toHaveBeenCalledWith("lan_download", { id: "webfile" });
+  const draft = panel.get("textarea");
+  await draft.setValue("  回复\n");
+  await draft.trigger("keydown", { key: "Enter", isComposing: true });
+  await draft.trigger("keydown", { key: "Enter", shiftKey: true });
+  expect(invoke).not.toHaveBeenCalledWith("lan_web_send", expect.anything());
+  await draft.trigger("keydown", { key: "Enter" });
+  await flushPromises();
+  expect(invoke).toHaveBeenCalledWith("lan_web_send", { link: peer.link, kind: "chat", text: "  回复\n" });
+  expect(invoke).toHaveBeenCalledWith("lan_web_messages", { link: peer.link, after: 2 });
+  expect(draft.element.value).toBe("");
+  await draft.setValue("粘贴内容");
+  await click(panel, "发送剪贴板");
+  expect(invoke).toHaveBeenCalledWith("lan_web_send", { link: peer.link, kind: "clipboard", text: "粘贴内容" });
+  responses.lan_web_send = () => { throw "链接失效"; };
+  await draft.setValue("暂存草稿");
+  await click(panel, "发送消息");
+  expect(draft.element.value).toBe("暂存草稿");
+  expect(panel.text()).toContain("链接失效");
+  responses.lan_status = null;
+  await click(panel, "停止接收");
+  expect(panel.find('[role="log"]').exists()).toBe(false);
+});
+
+it("网页分享向浏览器分片发送文件，支持多选和空文件", async () => {
+  responses.lan_status = peer.link;
+  responses.lan_web_begin = ({ name }) => name;
+  const view = await render(Lan);
+  const picker = view.get('.web-share input[type="file"]');
+  const size = 512 * 1024;
+  Object.defineProperty(picker.element, "files", { value: [
+    new File([new Uint8Array(size), "x"], "图.bin"), new File([], "空.txt"),
+  ] });
+  await picker.trigger("change");
+  await vi.waitFor(() => expect(invoke).toHaveBeenCalledWith("lan_web_append",
+    { link: peer.link, id: "空.txt", offset: 0, data: "" }));
+  expect(invoke).toHaveBeenCalledWith("lan_web_begin", { link: peer.link, name: "图.bin", bytes: size + 1 });
+  expect(invoke).toHaveBeenCalledWith("lan_web_append", { link: peer.link, id: "图.bin", offset: size, data: "eA==" });
+});
+
+it("恢复默认浮动按钮外观保留 UA，并应用到当前网页", async () => {
+  localStorage.setItem("browser.ua.v1", JSON.stringify({mode:"custom", custom:"Reader/1", color:"#ffffff", size:88}));
+  const view = await render(Browser);
+  view.vm.showTools("https://example.org/docs");
+  await click(view, "恢复默认外观");
+  expect(JSON.parse(localStorage.getItem("browser.ua.v1"))).toEqual({mode:"custom",custom:"Reader/1", color:"#105442",size:58});
+  await click(view, "应用设置并返回网页");
+  expect(invoke).toHaveBeenCalledWith("open_browser", { address:"https://example.org/docs", resume:true, userAgent:"Reader/1" });
 });

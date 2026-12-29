@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "AutoBackup",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "identifier": "com.qiphon.autobackup",
   "build": {
     "beforeDevCommand": "npm run dev",
@@ -25,6 +25,12 @@
   "bundle": {
     "active": true,
     "targets": "all",
+    "windows": {
+      "nsis": {
+        "languages": ["English", "SimpChinese"],
+        "installerHooks": "nsis/installer-hooks.nsh"
+      }
+    },
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",

@@ -12,12 +12,13 @@ import { computed, nextTick, onUnmounted, ref, watch } from "vue";
 
 import { readScopes, saveScopes, type Scope } from "./profileSettings";
 const emit = defineEmits<{ working: [busy:boolean] }>();
-type Source = { index: number; name: string; storedName?: string };
-type Selection = { items?: Source[]; cancelled?: boolean };
+type Source = { selection?: string; index: number; name: string; storedName?: string };
+let nativeBatch = false;
+type Selection = { nativeBatch?: boolean; items?: Source[]; cancelled?: boolean };
 type Backup = { id: string; name: string; size: number; modified?: number };
 const gallery = ref<{directory:string; files:Backup[]; id:string}>();
 const galleryView = ref<InstanceType<typeof Drive>>();
-type BackupPage = { files: Backup[]; names?: string[]; versions?: string[]; has_more: boolean };
+type BackupPage = { files: Backup[]; names?: string[]; has_more: boolean };
 
 const props = defineProps<{ folder: string; macFolders?: boolean }>();
 const macBusy = ref(false);
@@ -54,7 +55,7 @@ async function configure(mode?: string) {
       schedule.value = result;
       if (mode !== undefined) {
         scheduleError.value = "";
-        if (mode !== "allowMobile" && mode !== "wifiOnly") {
+        if (mode !== "allowMobile" && mode !== "wifiOnly" && mode !== "stopOnce" && mode !== "destination") {
           pendingMode.value = null;
           localStorage.removeItem("autobackup.pending-mode");
         }
@@ -105,6 +106,14 @@ const files = ref<Backup[]>([]);
 const problems = ref<{ source: Source; message: string }[]>([]);
 const queued = ref(new Set<number>());
 const retrying = ref<number>();
+const runningJob = ref<number>();
+async function stopManual() {
+  if (runningJob.value == null) return;
+  try {
+    await invoke("stop_manual_backup", {id:runningJob.value});
+    if (runningJob.value != null) progress.value = "正在停止备份…";
+  } catch { error.value = harmony ? "停止失败，请稍后重试。" : "停止失败，请从传输通知重试。"; }
+}
 const batch = ref<{ done: number; total: number; name: string }>();
 let generation = 0;
 const active = ref("");
@@ -154,7 +163,7 @@ watch(scopes, () => { saveScopes(scopes.value); excluded.value.clear(); selected
 watch(() => props.folder, () => {
   generation++;
   category.value = "";
-  if (mounted) void configure(schedule.value.mode);
+  if (mounted) void configure("destination");
   queued.value.clear();
   batch.value = undefined;
   selected.value = [];
@@ -189,6 +198,7 @@ function select() {
       const result = await invoke<Selection>("select_backup_sources", args);
       if (!mounted || generation !== current) return;
       if (result.cancelled) continue;
+      nativeBatch = !!result.nativeBatch;
       if (!combined.size) {
         problems.value = [];
         excluded.value.clear();
@@ -227,7 +237,10 @@ async function single() {
   const current = generation;
   await task("请选择要上传的文件…", async () => {
     const result = await invoke<Selection>("select_backup_sources", {mode:"single", append:true});
-    if (!result.cancelled && result.items?.length === 1) picked = result.items[0];
+    if (!result.cancelled && result.items?.length === 1) {
+      nativeBatch = !!result.nativeBatch;
+      picked = result.items[0];
+    }
   });
   if (picked && mounted && generation === current) upload([picked], true);
 }
@@ -245,12 +258,51 @@ function upload(queue: Source[], preserve = false) {
     try {
       while (queue.length && valid()) {
         batch.value = undefined;
+        if (harmony || nativeBatch) {
+          type Update = { id:number; done:number; name:string };
+          const updates = harmony ? {onmessage: (_event: Update) => {}}
+            : new (await import("@tauri-apps/api/core")).Channel<Update>();
+          const total = queue.length;
+          const previous = new Set(queue.map(item => item.index));
+          batch.value = {total, name:"", done:0};
+          const currentBatch = batch.value;
+          progress.value = harmony ? "正在核对备份版本…" : "正在核对网盘文件名…";
+          updates.onmessage = ({ id, done, name }: Update) => {
+            if (!valid() || batch.value !== currentBatch) return;
+            runningJob.value = id;
+            if (!name) return;
+            batch.value.done = done;
+            batch.value.name = name;
+            progress.value = "正在备份 " + (done + 1) + "/" + total;
+          };
+          for (const index of previous) queued.value.delete(index);
+          type Result = {saved:number; skipped:number; failed:{index:number; message:string}[]; stopped:boolean};
+          const result = await invoke<Result>("upload_backup_batch", {folder, items:queue, updates});
+          if (!valid()) return;
+          runningJob.value = undefined;
+          if (!preserve && !result.stopped) selected.value = [];
+          if (result.saved) {
+            manualUpload.value = Date.now();
+            try { localStorage.setItem("backup.lastUpload", String(manualUpload.value)); } catch { /* session only */ }
+          }
+          const byIndex = new Map(queue.map(source => [source.index, source]));
+          if (!result.stopped) problems.value = problems.value.filter(item => !previous.has(item.source.index));
+          for (const {index, message} of result.failed) {
+            const source = byIndex.get(index);
+            if (source && !problems.value.some(p => p.source.index === index)) problems.value.push({source, message});
+          }
+          progress.value = (result.stopped ? "已停止。" : "") + "已备份 " + result.saved +
+            " 个文件，已跳过 " + result.skipped + (harmony ? " 个相同版本，失败 " : " 个同名文件，失败 ") + result.failed.length + " 个。";
+          if (result.stopped) { queued.value.clear(); return; }
+          queue = nextRetries();
+          continue;
+        }
         try {
           for (let start = 0; ; start += 100) {
-            progress.value = (harmony ? "正在核对备份版本 · 第 " : "正在核对网盘文件名 · 第 ") + (start / 100 + 1) + " 页";
-            const page = await invoke<BackupPage>("list_file_backups", { folder, offset: start });
+            progress.value = "正在核对网盘文件名 · 第 " + (start / 100 + 1) + " 页";
+            const page = await invoke<BackupPage>("list_file_backups", { folder, offset: start, forUpload: true });
             if (!valid()) return;
-            const keys = harmony ? page.versions ?? [] : page.names ?? page.files.map(file => file.name);
+            const keys = page.names ?? page.files.map(file => file.name);
             for (const key of keys) known.add(key);
             if (!page.has_more) break;
           }
@@ -277,18 +329,13 @@ function upload(queue: Source[], preserve = false) {
           progress.value = (retryBatch ? "正在重传 " : "正在上传 ") + (index + 1) + "/" + queue.length;
           try {
             const name = source.storedName ?? source.name;
-            if (!harmony && known.has(name)) {
+            if (known.has(name)) {
               skipped++;
             } else {
-              const result = await invoke("upload_backup_file", {
-                folder, index: id, name: source.name, ...(harmony ? { versions:known } : {}),
-              });
-              if (harmony && result === null) skipped++;
-              else {
-                if (!harmony) known.add(name);
-                manualUpload.value = Date.now();
-                try { localStorage.setItem("backup.lastUpload", String(manualUpload.value)); } catch { /* session only */ }
-              }
+              await invoke("upload_backup_file", { folder, index: id, name: source.name });
+              known.add(name);
+              manualUpload.value = Date.now();
+              try { localStorage.setItem("backup.lastUpload", String(manualUpload.value)); } catch { /* session only */ }
             }
             if (!valid()) return;
             if (retryBatch) problems.value = problems.value.filter(item => item.source.index !== id);
@@ -306,11 +353,12 @@ function upload(queue: Source[], preserve = false) {
           batch.value.done++;
         }
         progress.value = (retryBatch ? "本次重传成功 " : "已备份 ") + (queue.length - failed - skipped)
-          + " 个文件，已跳过 " + skipped + (harmony ? " 个相同版本，失败 " : " 个同名文件，失败 ") + failed + " 个。";
+          + " 个文件，已跳过 " + skipped + " 个同名文件，失败 " + failed + " 个。";
         queue = nextRetries();
         retryBatch = true;
       }
     } finally {
+      runningJob.value = undefined;
       batch.value = undefined;
       retrying.value = undefined;
     }
@@ -403,6 +451,8 @@ function download(file: Backup) {
             :disabled="changing || schedule.running" @click="configure('check')">立即检查</button>
           <button v-if="!harmony && pendingMode && scheduleError" class="secondary" type="button"
             :disabled="changing" @click="configure(pendingMode)">重试恢复后台备份</button>
+          <button v-if="schedule.running" type="button" class="secondary" :disabled="changing"
+            @click="configure('stopOnce')">停止本次自动备份</button>
           <div class="sync-times">
             <div>上次检查完成：{{ timestamp(schedule.lastCheck) }}</div>
             <div>上次上传完成：{{ timestamp(Math.max(manualUpload, schedule.lastUpload || 0)) }}</div>
@@ -420,6 +470,7 @@ function download(file: Backup) {
       <template v-if="batch">
         <progress :value="batch.done" :max="batch.total" aria-label="已处理文件数" />
         <span class="file-name" :title="batch.name">{{ batch.name }}</span>
+        <button v-if="runningJob != null" class="secondary" type="button" @click="stopManual">停止本次备份</button>
       </template>
     </div>
     <p v-if="error" class="error" role="alert">{{ error }}</p>
@@ -449,7 +500,7 @@ function download(file: Backup) {
       :note="files.length ? files.length + ' 项' : ''" :collapsed="android || macFolders">
       <button class="secondary" type="button" :disabled="Boolean(active)"
         @click="task('正在读取网盘备份…', () => fetchPage(folder))">查看网盘备份</button>
-      <p v-if="listingLoaded && !files.length && !hasMore">该应用目录中暂无备份文件。</p>
+      <p v-if="listingLoaded && !files.length && !hasMore">该目录中暂无备份文件。</p>
       <section v-if="files.length" class="cloud">
         <div v-if="!category" class="folders">
           <button v-for="group in folders" :key="group.name" class="folder-card"

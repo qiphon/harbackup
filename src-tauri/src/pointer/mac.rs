@@ -292,7 +292,7 @@ struct Session {
     center: NSPoint,
     motion: super::Capture,
     warped_at: Instant,
-    tap: Option<quartz::Tap>,
+    taps: Vec<quartz::Tap>,
     dock: Option<u8>,
 }
 
@@ -315,7 +315,7 @@ fn warp(point: NSPoint) -> Result<(), String> {
 
 impl Drop for Session {
     fn drop(&mut self) {
-        self.tap.take();
+        self.taps.clear();
         self.sampler.take();
         self.panel.orderOut(None);
         NSCursor::unhide();
@@ -401,11 +401,11 @@ pub(super) fn start(mtm: MainThreadMarker, keyboard: bool) -> Result<(u32, bool)
         center,
         motion,
         warped_at: Instant::now(),
-        tap: quartz::Tap::install(),
+        taps: quartz::Tap::install(),
         dock: None,
     };
     session.recenter()?;
-    let has_tap = session.tap.is_some();
+    let has_tap = session.taps.iter().any(quartz::Tap::intercepts_system);
     ACTIVE.with_borrow_mut(|slot| *slot = Some(session));
     Ok((id, has_tap))
 }
@@ -413,9 +413,11 @@ pub(super) fn start(mtm: MainThreadMarker, keyboard: bool) -> Result<(u32, bool)
 pub(super) fn restore_tap() {
     ACTIVE.with(|slot| {
         if let Ok(slot) = slot.try_borrow()
-            && let Some(tap) = slot.as_ref().and_then(|s| s.tap.as_ref())
+            && let Some(session) = slot.as_ref()
         {
-            tap.enable();
+            for tap in &session.taps {
+                tap.enable();
+            }
         }
     });
 }
@@ -426,7 +428,7 @@ pub(super) fn capture_gesture(event: &objc2_core_graphics::CGEvent) -> bool {
             return false;
         };
         let Some(s) = slot.as_mut() else { return false };
-        if s.tap.is_none()
+        if s.taps.is_empty()
             || !s.panel.isKeyWindow()
             || s.renewed.elapsed() >= super::LEASE
             || s.sampler
@@ -467,16 +469,14 @@ impl Session {
 
 // Only the owner in the webview may renew the session. The native input
 // loop must never keep its own authorization alive after a crash or reload.
-pub(super) fn renew(id: u32) -> bool {
+pub(super) fn renew(id: u32) -> Option<bool> {
     ACTIVE.with_borrow_mut(|slot| {
-        let Some(s) = slot.as_mut().filter(|s| s.id == id) else {
-            return false;
-        };
+        let s = slot.as_mut().filter(|s| s.id == id)?;
         if s.renewed.elapsed() > super::LEASE {
-            return false;
+            return None;
         }
         s.renewed = Instant::now();
-        true
+        Some(quartz::Tap::refresh(&mut s.taps))
     })
 }
 

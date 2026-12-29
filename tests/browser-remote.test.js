@@ -2,7 +2,7 @@
 import { it, expect, vi, afterEach } from "vitest";
 import script from "../src-tauri/src/browser-remote.js?raw";
 
-const press = step => window.eval(script + "(" + step + ")");
+const press = step => window.eval(script)(typeof step === "string" ? step : ["ArrowUp","Enter","ArrowDown"][step + 1]);
 function setup(html) {
   document.body.innerHTML = html;
   vi.spyOn(HTMLElement.prototype,"getClientRects").mockReturnValue([new DOMRect(0,0,100,40)]);
@@ -49,4 +49,31 @@ it("does not move behind an open dialog", () => {
   setup("<button>background</button><dialog open><button id='ok'>OK</button></dialog>");
   press(-1); press(1);
   expect(document.activeElement.id).toBe("ok");
+});
+
+it("uses screen direction for a grid and leaves editing to the WebView", () => {
+  setup('<button>A</button><button>B</button><button>C</button><input value="ab">');
+  const [a,b,c,d] = Array.from(document.body.children);
+  for (const [i,el] of [a,b,c,d].entries()) {
+    el.getBoundingClientRect = () => new DOMRect(i%2*100,Math.floor(i/2)*60,90,50);
+  }
+  a.focus();
+  press("ArrowDown"); expect(document.activeElement).toBe(c);
+  press("ArrowRight"); expect(document.activeElement).toBe(d);
+  d.setSelectionRange(1,1);
+  expect(press("ArrowLeft")).toBe(false);
+  expect(document.activeElement).toBe(d);
+  press("ArrowUp"); expect(document.activeElement).toBe(b);
+  press("ArrowLeft"); expect(document.activeElement).toBe(a);
+});
+
+it("reaches the floating menu from the right edge or an empty page, but not from a modal", () => {
+  setup("");
+  expect(press("ArrowRight")).toBe("menu");
+  setup("<button>last</button>");
+  document.querySelector("button").focus();
+  expect(press("ArrowRight")).toBe("menu");
+  document.body.innerHTML = "<dialog open><button>ok</button></dialog>";
+  document.querySelector("button").focus();
+  expect(press("ArrowRight")).not.toBe("menu");
 });

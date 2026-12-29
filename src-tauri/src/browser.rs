@@ -504,6 +504,7 @@ pub async fn open_browser(
             .join("browser-dot.json");
         let saved_position = position_file.clone();
         let token = Uuid::new_v4().to_string();
+        let tools_url = format!("https://tools.autobackup.invalid/{token}");
         #[cfg(target_os = "windows")]
         {
             // Keep even older WebView2 runtimes separate from the main app.
@@ -562,7 +563,7 @@ pub async fn open_browser(
                     tauri::async_runtime::spawn(async move { show_tools(&app, &link); });
                     return false;
                 }
-                if url.as_str() == "https://tools.autobackup.invalid/" {
+                if url.as_str() == tools_url {
                     let handle = owner.clone();
                     let id = label.clone();
                     tauri::async_runtime::spawn(async move {

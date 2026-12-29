@@ -36,6 +36,30 @@ function mimeType(name: string): string {
   }
 }
 
+// Walk complete top-level ISO BMFF headers only. An mdat box can span
+// gigabytes, with the index immediately after its payload.
+function indexBlock(head: ArrayBuffer, size: number): number {
+  const view = new DataView(head);
+  let at = 0;
+  while (at + 8 <= head.byteLength) {
+    const type = view.getUint32(at + 4);
+    let length = view.getUint32(at);
+    if (length === 1) {
+      if (at + 16 > head.byteLength) return -1;
+      length = view.getUint32(at + 8) * 4294967296 + view.getUint32(at + 12);
+      if (length < 16) return -1;
+    }
+    if (length < 8 || length > size - at) return -1;
+    at += length;
+    if (type === 0x6d646174) { // mdat
+      return at >= BLOCK && size - at >= 8 ? Math.floor(at / BLOCK) * BLOCK : -1;
+    }
+    // ftyp, wide, free, skip and uuid may precede mdat. Stop at moov or moof.
+    if (![0x66747970, 0x77696465, 0x66726565, 0x736b6970, 0x75756964].includes(type)) return -1;
+  }
+  return -1;
+}
+
 function parseRange(value: string, size: number): Span | null {
   const parts = /^bytes=(\d*)-(\d*)$/i.exec(value.trim());
   if (!parts || (!parts[1] && !parts[2])) return null;
@@ -171,6 +195,11 @@ class Playback {
     const job = this.fetch(start).then((data: ArrayBuffer) => {
       if (this.closed) throw new Error('closed');
       this.cache.set(start, data);
+      if (start === 0 && this.size > BLOCK * 2 && this.active < MAX_FETCH && !this.waiting.length &&
+        ['video/mp4', 'video/quicktime', 'audio/mp4'].includes(this.mime)) {
+        const hint = indexBlock(data, this.size);
+        if (hint > BLOCK) this.block(hint).catch(() => { /* Optional, retry on a seek. */ });
+      }
       this.touch(start);
       return data;
     }).finally(() => { this.pending.delete(start); });

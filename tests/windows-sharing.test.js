@@ -56,6 +56,25 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
+it("shows a pending keyboard request across tabs and only upgrades by explicit local approval", async () => {
+  await launch();
+  await tab("局域网互传");
+  await click("允许对方控制本机鼠标", panel());
+  await tab("网盘");
+  snapshot.keyboard_request = peer.link;
+  await tick(1850);
+  expect(view.get(".sharing-status").text()).toContain("请求键盘授权");
+  expect(calls("mouse_allow")).toEqual([{link:peer.link}]);
+  await click("管理共享");
+  expect(panel().text()).toContain("电脑 请求同时使用键盘");
+  await click("允许对方同时控制键盘", panel());
+  expect(calls("mouse_allow").at(-1)).toEqual({link:peer.link, keyboard:true, upgrade:true});
+  expect(calls("remember_lan_input")).toEqual([]);
+  await tab("网盘");
+  expect(view.get(".sharing-status").text()).toContain("接收键鼠");
+  expect(view.get(".sharing-status").text()).not.toContain("请求键盘授权");
+});
+
 it("keeps receiver and clipboard leases across all tabs, stops on explicit shutdown", async () => {
   await launch();
   await tab("局域网互传");

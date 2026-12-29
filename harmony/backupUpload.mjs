@@ -1,7 +1,6 @@
 import { sha256 } from '@noble/hashes/sha2'
-const fileApi = 'https://pan.baidu.com/rest/2.0/xpan/file'
+import { fileApi, form, withDirectory, ensureDirectory } from './backupDirectory.mjs'
 const uploadApi = 'https://d.pcs.baidu.com/rest/2.0/pcs/superfile2'
-const form = fields => ({body:new URLSearchParams(fields).toString()})
 const prefix = /^(.*\/autobackup-file-)([\da-f-]{36})(-.+)$/i
 
 // Only the opaque upload ID and generated UUID are persisted, in native private
@@ -30,6 +29,10 @@ export function createUploader(native, json, getAccount, revision) {
     await guard?.()
     current()
     const {size,hashes,contentMd5} = prepared ?? await native('hash',source)
+    const dir = path.slice(0,path.lastIndexOf('/'))
+    // Configuration backup skips the batch listing, so provision nested
+    // directories up front even if precreate returns a generic error.
+    if (source.text !== undefined && dir.slice(6).includes('/')) await ensureDirectory(send,dir)
     const parts = path.match(prefix)
     const logical = parts ? parts[1] + parts[3] : path
     const id = source.text === undefined ? await checkpointKey(token,logical,size,hashes) : ''
@@ -62,9 +65,9 @@ export function createUploader(native, json, getAccount, revision) {
       // A dropped create response can leave a completed file at the target.
       // Never re-send or acknowledge an unverified file at that path.
       if (prior?.finalizing) {
-        const dir = path.slice(0,path.lastIndexOf('/'))
         for (let start=0; ; start+=100) {
-          const {list} = await send(fileApi,{method:'list',dir,start,limit:100})
+          const page = () => send(fileApi,{method:'list',dir,start,limit:100})
+          const {list} = start ? await page() : await withDirectory(send,dir,page)
           if (!Array.isArray(list)) throw '无法核对网盘目录，请重试。'
           const entry = list.find(item => item.path === path)
           if (entry) {
@@ -76,19 +79,22 @@ export function createUploader(native, json, getAccount, revision) {
           if (list.length < 100) break
         }
       }
-      let pre
-      try { pre = await prepare(prior ? {uploadid:prior.uploadid} : {}) }
-      catch (error) {
-        if (!prior || error !== '上传会话已过期') throw error
-        await save('')
-        pre = await prepare()
-      }
+      const uuid = prior?.uuid ?? parts?.[2]
+      const pre = await withDirectory(send,dir,async () => {
+        try { return await prepare(prior ? {uploadid:prior.uploadid} : {}) }
+        catch (error) {
+          if (!prior || error !== '上传会话已过期') throw error
+          await save('')
+          prior = undefined
+          return prepare()
+        }
+      })
       if (pre.return_type === 2 && !pre.uploadid) return await verify(pre)
       const {block_list:needed,uploadid} = pre
       if (!uploadid || typeof uploadid !== 'string' || !Array.isArray(needed) ||
           new Set(needed).size !== needed.length ||
           needed.some(i => !Number.isInteger(i) || i < 0 || i >= hashes.length)) throw '预上传失败'
-      const checkpoint = {uploadid,uuid:prior?.uuid ?? parts?.[2]}
+      const checkpoint = {uploadid,uuid}
       await save(JSON.stringify(checkpoint))
 
       const length = i => Math.min(4194304,size-i*4194304)
@@ -109,7 +115,8 @@ export function createUploader(native, json, getAccount, revision) {
         if (failed) throw failed.reason
       }
       await save(JSON.stringify({...checkpoint,finalizing:true}))
-      return await verify(await send(fileApi,{method:'create'},form({...fields,uploadid})))
+      const create = () => send(fileApi,{method:'create'},form({...fields,uploadid}))
+      return await verify(await withDirectory(send,dir,create))
     } finally {
       pending.delete(id)
     }

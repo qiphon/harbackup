@@ -111,3 +111,51 @@ it("备份列表预览使用实际应用目录，返回后保留图片分类",as
   expect(v.find("img").exists()).toBe(false);
   expect(v.get(".crumb").text()).toContain("图片");
 });
+
+it("原图不可用时显示网盘缩略图，移动端字节数组也能预览", async () => {
+  invoke.mockReset().mockImplementation(async command => {
+    if (command === "drive_list") return { items: [{ id: "9", name: "手机照片.HEIC", size: 1234 }], more: false };
+    if (command === "drive_thumbnail") return [255, 216, 255, 217];
+    if (command === "drive_preview") throw "无法获取原图";
+  });
+  const view = mount(Drive);
+  await flushPromises();
+  await view.get("[data-entry]").trigger("click");
+  await vi.waitFor(() => expect(view.get(".preview-error").text()).toContain("网盘缩略图"));
+  expect(view.get(".preview-error img").attributes("src")).toMatch(/^data:image\/jpeg;base64,/);
+  expect(view.get(".preview-error").text()).toContain("重试预览");
+  expect(invoke.mock.calls.filter(([cmd]) => cmd === "drive_thumbnail")).toHaveLength(1);
+});
+
+it("只请求可见行的缩略图，离开目录后忽略迟到的响应", async () => {
+  const observers = [];
+  vi.stubGlobal("IntersectionObserver", class {
+    constructor(callback) { observers.push(callback); }
+    observe() {}
+    disconnect() {}
+  });
+  try {
+    let finish;
+    invoke.mockReset().mockImplementation(async (cmd, args) => {
+      if (cmd === "drive_list") return { items: [
+        { name: "目录", folder: true, id: "10" },
+        { name: "照片.jpg", folder: false, id: args.directory === "/" ? "11" : "12", size: 28 },
+      ], more: false };
+      if (cmd === "drive_thumbnail") return new Promise(resolve => { finish = resolve; });
+    });
+    const view = mount(Drive);
+    await flushPromises();
+    expect(invoke).not.toHaveBeenCalledWith("drive_thumbnail", expect.anything());
+    observers[0]([{ isIntersecting: true }]);
+    await flushPromises();
+    expect(invoke).toHaveBeenCalledWith("drive_thumbnail", { directory: "/", id: "11" });
+    await view.get("[data-entry]").trigger("click");
+    await flushPromises();
+    finish([255,216,255,217]);
+    await flushPromises();
+    expect(view.find(".thumbnail img").exists()).toBe(false);
+    expect(invoke.mock.calls.filter(([cmd]) => cmd === "drive_thumbnail")).toHaveLength(1);
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});

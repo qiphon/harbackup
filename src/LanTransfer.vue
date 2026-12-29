@@ -1,5 +1,7 @@
 <script setup lang="ts">
 const harmony = String(import.meta.env.HARMONY) === "true";
+import { QrcodeSvg } from "qrcode.vue";
+import WebConversation from "./WebConversation.vue";
 import LanPhoto from "./LanPhoto.vue";
 import { History, Clipboard, Download, Radio, Send } from "@lucide/vue";
 import FeaturePanel from "./FeaturePanel.vue";
@@ -10,7 +12,7 @@ import LanSharing from "./LanSharing.vue";
 import LanNavigation from "./LanNavigation.vue";
 import { onMounted, onUnmounted, ref, watch } from "vue";
 
-const props = withDefaults(defineProps<{ syncStatus?: string; visible?: boolean; resumeNotice?: string; waiting?: boolean }>(), {visible:true});
+const props = withDefaults(defineProps<{ settingsOpen?: boolean; syncStatus?: string; visible?: boolean; resumeNotice?: string; waiting?: boolean }>(), {visible:true});
 const emit = defineEmits<{ configurationChanged: []; sharing:[enabled:boolean]; cancelResume:[]; inputState:[status:string] }>();
 
 type TransferRecord = { id: string; name: string; bytes: number; received_at: number };
@@ -94,16 +96,17 @@ onUnmounted(() => clearInterval(timer));
       <p>让设备连接同一 Wi-Fi 或有线网络，再直接发送文件。</p>
     </header>
 
-    <LanSharing :sync-status="syncStatus" :visible="visible" :resume-notice="resumeNotice" :waiting="waiting"
+    <LanSharing :settings-open="settingsOpen" :sync-status="syncStatus" :visible="visible" :resume-notice="resumeNotice" :waiting="waiting"
       @input-state="emit('inputState', $event)"
       @sharing="emit('sharing', $event)" @cancel-resume="emit('cancelResume')"
       @configuration-changed="emit('configurationChanged')" />
 
-    <div class="transfer-grid">
-      <FeaturePanel data-lan-section="接收文件" name="lan-receive" label="接收文件" :icon="Radio" :pinned="!!invitation">
-        <p v-if="!invitation">开启后，把临时链接发给同一网络里的设备。</p>
+    <div class="transfer-grid" :class="{ sharing: invitation }">
+      <FeaturePanel class="web-share" data-lan-section="接收文件" name="lan-receive" label="接收文件 · 网页分享" :icon="Radio" :pinned="!!invitation">
+        <p v-if="!invitation">生成 15 分钟有效的链接和二维码，用浏览器和你聊天、互发剪贴板文字和文件。</p>
         <template v-else>
-          <p>链接 15 分钟后失效。接收期间请保持应用打开，并在可信网络使用。</p>
+          <p>链接 15 分钟后失效。请保持应用打开，持有链接的人均可查看本次分享。仅在可信网络使用。</p>
+          <QrcodeSvg :value="invitation" :size="148" :margin="4" role="img" aria-label="网页分享二维码" />
           <label for="invite">接收链接</label>
           <div class="link-row">
             <input id="invite" ref="inviteInput" :value="invitation" readonly @focus="inviteInput?.select()" />
@@ -111,9 +114,10 @@ onUnmounted(() => clearInterval(timer));
           </div>
         </template>
         <button v-if="invitation" type="button" :disabled="busy"
-          @click="action(async () => { await invoke('lan_stop'); await refresh(); })">停止接收</button>
+          @click="action(async () => { await invoke('lan_stop'); invitation = null; await refresh(); })">停止接收</button>
         <button v-else class="primary-action" type="button" :disabled="busy"
           @click="action(async () => { invitation = await invoke<string>('lan_start'); })">开启接收</button>
+        <WebConversation v-if="invitation" :key="invitation" :link="invitation" />
       </FeaturePanel>
 
       <FeaturePanel data-lan-section="发送文件" name="lan-send" :label="harmony ? '浏览器互传' : '发送文件'" :icon="Send">
@@ -156,6 +160,7 @@ header p, section p { margin-top: 6px; }
 .transfer-grid { display: grid; gap: 16px; grid-template-columns: repeat(2,minmax(0,1fr)); align-items: start; }
 form { display: flex; flex-direction: column; gap: 10px; }
 
+.transfer-grid.sharing { grid-template-columns: minmax(0,1fr); }
 .link-row, .history li { display: flex; align-items: center; gap: 10px; }
 .link-row input, .history li > div { flex: 1; min-width: 0; }
 .history li { margin-top: 14px; border-top: 1px solid var(--border); padding-top: 14px; }

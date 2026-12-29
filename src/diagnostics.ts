@@ -21,14 +21,14 @@ function stepFor(command: string, input?: InvokeArgs): Step | undefined {
     case "lan_answer_pair": return args.accept ? "accept" : "reject";
     case "open_cast_window": return args.close ? "close" : "open";
     case "browser_room": return args.text == null ? "open" : "send";
-    case "browser_file_finish": case "peer_file_finish": return args.cancel ? "cancel" : "finish";
+    case "library_file_finish": case "browser_file_finish": case "peer_file_finish": return args.cancel ? "cancel" : "finish";
     case "mouse_allow": return args.typing ? "typing" : "receive";
     case "mouse_send": return args.packet === null ? "handshake" : "send";
     case "mouse_lease": case "clip_lease": return args.stop ? "close" : "status";
     case "cloud_targets": step = fields(args.request).action; break;
     case "mouse_position": step = args.mode === "capture" ? "backgroundInput" : args.mode === "release" ? "releaseInput" : args.mode; break;
     case "media_backup": step = args.mode ?? "status"; break;
-    case "backup_permissions": case "tv_startup": case "mac_folder_backup":
+    case "lan_library": case "backup_permissions": case "tv_startup": case "mac_folder_backup":
     case "browser_bookmarks": case "bt_tasks": case "local_profile": step = args.action; break;
   }
   return typeof step === "string" && owns(catalog.steps, step) ? step as Step : undefined;
@@ -61,6 +61,7 @@ export function invoke<T>(command: string, args?: InvokeArgs, options?: InvokeOp
   const quiet = owns(catalog.monitors, command) || step === "status" || step === "list";
   const finish = quiet ? undefined : beginTrace(command, step);
   function failed(error: unknown) {
+    if (command === "camera_frame" && error === "播放已停止。") return;
     if (command === "screen_read" && error === "等待对方向本机投屏…") return;
     const reason = reasonFor(error);
     if (finish) finish(reason === "cancel" ? "cancel" : "error", step, reason);

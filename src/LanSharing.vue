@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import LanPhoto from "./LanPhoto.vue";
 import { useSentPhotos } from "./lanPhoto";
-import { Network, History, Globe, QrCode, ScanLine, Cable, Unplug, Monitor, MessageCircle, Clipboard, ExternalLink, Keyboard } from "@lucide/vue";
+import LanCamera from "./LanCamera.vue";
+import { Cctv, Network, History, Globe, QrCode, ScanLine, Cable, Unplug, Monitor, MessageCircle, Clipboard, ExternalLink, Keyboard } from "@lucide/vue";
 import FeaturePanel from "./FeaturePanel.vue";
 import InlineDetails from "./InlineDetails.vue";
 import { QrcodeSvg } from "qrcode.vue";
@@ -11,9 +12,11 @@ import BrowserCast from "./BrowserCast.vue";
 import ScreenCast from "./ScreenCast.vue";
 import HarmonyInput from "./HarmonyInput.vue";
 const harmony = String(import.meta.env.HARMONY) === "true";
+import LanInput from "./LanInput.vue";
 import MouseShare from "./MouseShare.vue";
 import type { InputPreferences } from "./sharedInput";
 import LanChat from "./LanChat.vue";
+import LanLibrary from "./LanLibrary.vue";
 import { copyLanText } from "./lanClipboard";
 import { invoke } from "./diagnostics";
 import { record } from "./operationLog";
@@ -31,13 +34,14 @@ type Snapshot = {
   known?: Known[];
   auto_paired?: Device[];
   input_preferences?: InputPreferences;
+  keyboard_request?: string | null;
   invitation?: Known & { id: string; auto_pair?: boolean };
   enabled: boolean; name: string | null; pin: string | null; devices: Device[];
   address?: string; scanner?: boolean; reconnecting?: string[];
   connections: Connection[]; clipboard: string | null; error: string | null;
 };
 
-const props = withDefaults(defineProps<{ syncStatus?: string; visible?: boolean; resumeNotice?: string; waiting?: boolean }>(), {visible:true});
+const props = withDefaults(defineProps<{ settingsOpen?: boolean; syncStatus?: string; visible?: boolean; resumeNotice?: string; waiting?: boolean }>(), {visible:true});
 const emit = defineEmits<{ configurationChanged: []; sharing:[enabled:boolean]; cancelResume:[]; inputState:[status:string] }>();
 const snapshot = ref<Snapshot | null>(null);
 const { photos, remember } = useSentPhotos();
@@ -423,6 +427,11 @@ onUnmounted(() => clearInterval(timer));
       </form>
     </FeaturePanel>
 
+    <FeaturePanel name="lan-camera" data-lan-section="局域网摄像头" label="局域网摄像头" :icon="Cctv"
+      hint="搜索 ONVIF 设备或播放 RTSP 视频流" collapsed v-slot="{ expanded }">
+      <LanCamera v-if="expanded && visible && !settingsOpen" :local-ip="snapshot?.address?.split(':')[0] || localIp" />
+    </FeaturePanel>
+
     <div v-if="snapshot?.invitation" role="alert" class="pairing">
       <strong>{{ snapshot.invitation.name }}（{{ snapshot.invitation.ip }}）请求配对</strong>
       <p v-if="snapshot.invitation.auto_pair">对方希望以后自动配对。双方开启共享时可自动连接并互传文件和消息，可在「曾连接的设备」中关闭。</p>
@@ -578,6 +587,8 @@ onUnmounted(() => clearInterval(timer));
               </ul>
               <div class="panes">
                 <p v-if="!peer">请选择要聊天与共享的设备。</p>
+                <LanLibrary v-if="peer" :key="'library-' + peer.link" :link="peer.link" :name="peer.name"
+                  :visible="visible && expanded && !settingsOpen && !snapshot.reconnecting?.includes(peer.link)" />
                 <LanChat v-for="connection in snapshot.connections" v-show="peer?.link === connection.link"
                   :key="connection.link" :link="connection.link" :name="connection.name" :active="peer?.link === connection.link" :visible="visible && expanded"
                   @unread="markUnread(connection.link, $event)" />
@@ -603,10 +614,13 @@ onUnmounted(() => clearInterval(timer));
       </FeaturePanel>
       <!-- Re-pairing can replace the session link between polls, clearing the
            chat selection even though there are still connected devices. -->
+      <LanInput v-if="!harmony && peer && visible && !settingsOpen && !snapshot.network_changed && !snapshot.reconnecting?.includes(peer.link)"
+        :key="peer.link" :peer="peer" class="card" />
       <HarmonyInput v-if="harmony && snapshot.connections.length" ref="inputSharing" :peers="snapshot.connections"
-        :active-link="peer?.link" :visible="visible" @input-state="emit('inputState', $event)" @pick="selectPeer" />
+        :active-link="peer?.link" :visible="visible && !settingsOpen" @input-state="emit('inputState', $event)" @pick="selectPeer" />
       <MouseShare v-else-if="snapshot.connections.length" ref="inputSharing" :peers="snapshot.connections"
         :active-link="peer?.link" :visible="visible" :preferences="snapshot.input_preferences"
+        :keyboard-request="snapshot.keyboard_request"
         @input-state="emit('inputState', $event)" @pick="selectPeer" />
       <ScreenCast v-if="visible && snapshot.connections.length" :peers="snapshot.connections" />
       <FeaturePanel v-if="snapshot.clipboard !== null" name="lan-clipboard" data-lan-section="剪贴板"

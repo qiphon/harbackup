@@ -73,7 +73,7 @@ async function restoreFile(file: Entry) {
   } catch (err) { message.value = String(err); }
   finally { deleting.value = false; }
 }
-const cache = ref<{ ticket: string; done: number; total: number; start?: () => void }>();
+const cache = ref<{ done: number; total: number }>();
 const preview = ref<Stream & { file: Entry }>();
 const nativePlaying = ref(false);
 const media = ref<HTMLMediaElement>();
@@ -83,10 +83,16 @@ const erika = ref(false);
 const software = ref(false);
 const playbackNotice = ref("");
 const hasCanvas = "OffscreenCanvas" in window;
-function erikaFailed(position: number, reason: string) {
+let tryErikaOnError = false;
+function supportsInlineMp4(file: Entry) {
+  // Prefer incremental playback without starting a WASM worker when supported.
+  return /\.(mp4|m4v)$/i.test(file.name.trimEnd()) &&
+    document.createElement("video").canPlayType('video/mp4; codecs="avc1.42E01E"') === "probably";
+}
+function erikaFailed(position: number, reason: string, streamError: boolean) {
   if (!erika.value) return;
   resumeAt = position;
-  if (preview.value?.native_video && !software.value) {
+  if (preview.value?.native_video && !software.value && !streamError) {
     // OffscreenCanvas can only be transferred once. Remount with a fresh canvas.
     software.value = true;
     return;
@@ -185,9 +191,9 @@ async function playMedia() {
   try {
     await player.play();
   } catch (error) {
-    if (media.value !== player || !preview.value || nativePlaying.value) return;
+    if (media.value !== player || !preview.value || nativePlaying.value || erika.value) return;
     if (error instanceof DOMException && error.name === "NotSupportedError") {
-      mediaError(player);
+      mediaError(player, 4);
       return;
     }
     ready();
@@ -227,11 +233,19 @@ function imageError(event: Event) {
   fail("图片预览失败，请重试或下载原文件。");
 }
 
-function mediaError(player: HTMLMediaElement | null) {
+function mediaError(player: HTMLMediaElement | null, fallbackCode?: number) {
   const current = preview.value;
-  if (!current || !player || media.value !== player || disposed || nativePlaying.value) return;
-  const code = player.error?.code;
+  if (!current || !player || media.value !== player || disposed || nativePlaying.value || erika.value) return;
+  const code = player.error?.code ?? fallbackCode;
   if (code === 1) return; // User abort or a superseded resource.
+  if (tryErikaOnError && (code === 3 || code === 4)) {
+    tryErikaOnError = false;
+    if (player.currentTime > 0) resumeAt = player.currentTime;
+    ready();
+    manualPlay.value = false;
+    erika.value = true;
+    return;
+  }
   const reason = code === 2 ? "network" : code === 3 ? "decode" : code === 4 ? "unsupported" : "unknown";
   if (!refreshed && (code !== 3 || current.segmented)) {
     record("media_player", "retry", { step:"load", reason });
@@ -258,7 +272,7 @@ function close() {
   manualPlay.value = false;
   attempt++;
   ready();
-  if (cache.value && !preview.value) release(cache.value.ticket);
+  tryErikaOnError = false;
   cache.value = undefined;
   if (preview.value?.ticket) release(preview.value.ticket);
   preview.value = pending.value = undefined;
@@ -334,38 +348,38 @@ async function open(file: Entry, retry = false, automatic = false) {
   message.value = "";
   timer = setTimeout(() => fail("获取网盘链接超时，请重试。"), 310_000);
   try {
-    const result = await invoke<string | Stream>("drive_preview", { directory: directory.value, id: file.id, ...(harmony && automatic ? {direct:true} : {}) });
+    const video = kind(file) === "video";
+    const progress = !harmony && video ? new Channel<[number, number] | null>() : undefined;
+    if (progress) {
+      progress.onmessage = status => {
+        if (disposed || current !== attempt) return;
+        if (!status || status[0] === status[1]) {
+          cache.value = undefined;
+          record("drive_cache_video", status ? "ok" : "error");
+        } else {
+          if (status[0] === 0) record("drive_cache_video", "start");
+          cache.value = { done: status[0], total: status[1] };
+        }
+      };
+    }
+    const result = await invoke<string | Stream>("drive_preview", {
+      directory: directory.value, id: file.id, progress, ...(harmony && automatic ? { direct: true } : {}),
+    });
     const ticket = typeof result === "string" ? result : result.ticket;
     if (disposed || current !== attempt) return release(ticket);
     clearTimeout(timer);
-    try {
-      const stream = typeof result === "string" ? { ticket, url: convertFileSrc(ticket, "drive") } : result;
-      const start = () => {
-        if (disposed || current !== attempt || preview.value) return;
-        preview.value = { ...stream, file };
-        pending.value = undefined;
-        erika.value = !harmony && kind(file) === "video" && !automatic && hasCanvas &&
-          ("VideoDecoder" in window || !!preview.value.native_video);
-        if (!harmony && kind(file) === "video" && !automatic && !erika.value) {
-          playbackNotice.value = "当前环境缺少 liberika 所需的视频接口，已使用应用内兼容播放。";
-        }
-        if (playable(file) && !erika.value) {
-          buffer();
-          void nextTick(() => { if (current === attempt) void playMedia(); });
-        }
-      };
-      if (!harmony && kind(file) === "video") {
-        cache.value = { ticket, done: 0, total: file.size };
-        const progress = new Channel<[number, number]>();
-        progress.onmessage = ([done, total]) => {
-          if (current === attempt && cache.value) cache.value = { ticket, done, total, start };
-        };
-        await invoke("drive_cache_video", { ticket, progress });
-        if (disposed || current !== attempt) return;
-        cache.value = undefined;
-      }
-      start();
-    } catch (error) { if (current === attempt && !cache.value) release(ticket); throw error; }
+    let stream: Stream;
+    try { stream = typeof result === "string" ? { ticket, url: convertFileSrc(ticket, "drive") } : result; }
+    catch (error) { release(ticket); throw error; }
+    preview.value = { ...stream, file };
+    pending.value = undefined;
+    const canUseErika = !harmony && video && hasCanvas && ("VideoDecoder" in window || !!preview.value.native_video);
+    tryErikaOnError = canUseErika && !automatic && supportsInlineMp4(file);
+    erika.value = canUseErika && !automatic && !tryErikaOnError;
+    if (playable(file) && !erika.value) {
+      buffer();
+      void nextTick(() => { if (current === attempt) void playMedia(); });
+    }
   } catch (error) {
     if (current === attempt) fail(String(error));
   } finally {
@@ -431,12 +445,10 @@ onUnmounted(() => { disposed = true; close(); });
     <div v-if="currentFile" ref="dialog" role="dialog" aria-modal="true" aria-label="文件预览" tabindex="-1" @keydown.esc="dismiss" @keydown="photoKey">
       <header><strong class="file-name" :title="currentFile.name">{{ currentFile.name }}</strong><button @click="dismiss">关闭预览</button></header>
       <div v-if="failure && pending" class="preview-error">
+        <DriveThumbnail v-if="kind(pending) === 'photo'" :directory="directory" :id="pending.id" fallback />
         <p role="alert" class="error">{{ failure }}</p>
         <button class="primary" @click="open(pending, true)">{{ playable(pending) ? "重试播放" : "重试预览" }}</button>
       </div>
-      <MediaLoading v-else-if="cache && !preview" class="preview-loading"
-        :title="'正在缓存视频 · ' + (cache.total ? Math.floor(cache.done * 100 / cache.total) : 0) + '%'"
-        :detail="size(cache.done) + ' / ' + size(cache.total) + '，缓存完成后自动播放。关闭预览将清除缓存。'" />
       <MediaLoading v-else-if="!preview" class="preview-loading" title="正在获取网盘链接…" detail="正在准备预览，可随时关闭。" />
       <PhotoPreview v-else-if="kind(preview.file) === 'photo'" :key="preview.url"
         :name="preview.file.name" :url="preview.url" @error="imageError" @step="stepPhoto" />
@@ -455,7 +467,6 @@ onUnmounted(() => { disposed = true; close(); });
         <button v-if="preview.native_video && playbackNotice && hasCanvas" @click="open(preview.file, true)">重试播放</button>
         <button v-if="preview.native_video" @click="playNative">使用系统播放器</button>
       </template>
-      <button v-if="cache?.start && !preview" class="primary" @click="cache.start()">边缓存边播放</button>
       <small v-if="cache && preview && !nativePlaying">后台缓存 {{ size(cache.done) }} / {{ size(cache.total) }}</small>
       <div v-if="photoIndex >= 0 && photos.length > 1" class="photo-strip" role="group" aria-label="图片缩略图">
         <button v-for="photo in nearbyPhotos" :key="photo.id" type="button" :aria-label="photo.name"
@@ -514,7 +525,7 @@ article { border-top: 1px solid var(--border); padding-top: 8px; gap: 6px; }
 .entry:disabled { opacity: 1; cursor: default; }
 .entry svg { color: var(--primary); }
 small { display: block; font-weight: 400; margin-top: 4px; }
-.preview-error { display: grid; gap: 12px; }
+.preview-error { display: grid; gap: 12px; grid-template-columns: minmax(0, 1fr); }
 .preview-loading { flex: 1; }
 [role=dialog] {
   position: fixed; inset: 0; z-index: 100; display: flex; flex-direction: column;

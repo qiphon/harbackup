@@ -162,6 +162,7 @@ impl Sharing {
             }
         }
         file.offset += bytes.len() as u64;
+        self.traffic.fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
         Ok(())
     }
 

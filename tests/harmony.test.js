@@ -105,9 +105,14 @@ it('does not upload a configuration larger than the restore limit in UTF-8',asyn
   await expect(invoke('backup_configuration',{folder:'Backup',bookmarks})).rejects.toContain('4 MiB')
   expect(native.mock.calls.some(([action])=>action==='hash')).toBe(false)
 })
-it.each(['..','a/b','a\\b',''])('rejects unsafe app folder %s',async folder=>{
-  await expect(setup().invoke('backup_configuration',{folder})).rejects.toBeTruthy()
-})
+it.each(['..','a//b','a\\b','','/apps/A','A/../b','A/.','A/','A/a:b','A/ b','A/c /b','A/\u0085b'])(
+  'rejects unsafe app folder %s before sending a request',async folder=>{
+    const {login,invoke,requests}=setup()
+    await login()
+    requests.length=0
+    await expect(invoke('backup_configuration',{folder})).rejects.toContain('请输入有效的网盘备份目录')
+    expect(requests).toEqual([])
+  })
 it('encrypts local history, rejects wrong password and restores with confirmation',async()=>{
   const {invoke,login,store}=setup()
   vi.stubGlobal('confirm',()=>true)

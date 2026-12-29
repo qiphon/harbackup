@@ -5,7 +5,7 @@
     button.type = "button";
     button.textContent = "•••";
     button.setAttribute("aria-label", "浏览器操作");
-    button.style.cssText = "all:initial;position:fixed;box-sizing:border-box;text-align:center;z-index:2147483647;padding:0;width:__DOT_SIZE__px;height:__DOT_SIZE__px;border:0;border-radius:50%;color:white;text-shadow:0 1px 3px black;background:__DOT_COLOR__;font:600 15px system-ui;cursor:pointer;touch-action:none;user-select:none";
+    button.style.cssText = "all:initial;position:fixed;box-sizing:border-box;text-align:center;z-index:2147483647;padding:0;width:__DOT_SIZE__px;height:__DOT_SIZE__px;border:0;border-radius:50%;color:white;text-shadow:0 1px 3px black;font:600 15px system-ui;cursor:pointer;touch-action:none;user-select:none";
     const ring = document.createElement("span");
     ring.style.cssText = "position:absolute;inset:4px;border:2.5px solid currentColor;border-top-color:transparent;border-radius:50%;pointer-events:none";
     ring.setAttribute("aria-hidden", "true");
@@ -49,15 +49,16 @@
       position = detail;
       restore();
     });
-    window.addEventListener("autobackup-dot", ({detail}) => {
-      if (!detail || !/^#[a-f0-9]{6}$/i.test(detail.color) || !Number.isInteger(detail.size) ||
+    function applyAppearance(detail) {
+      if (typeof detail?.color !== "string" || !/^#[a-f0-9]{6}$/i.test(detail.color) || !Number.isInteger(detail.size) ||
           detail.size < 44 || detail.size > 88) return;
       button.style.backgroundColor = detail.color;
       button.style.width = button.style.height = detail.size + "px";
       const rgb = detail.color.slice(1).match(/../g).map(c => parseInt(c, 16));
       button.style.color = rgb[0]*299 + rgb[1]*587 + rgb[2]*114 > 145000 ? "black" : "white";
       if (!start) restore();
-    });
+    }
+    window.addEventListener("autobackup-dot", ({detail}) => applyAppearance(detail));
     button.onpointerdown = event => {
       if (!event.isPrimary || event.button !== 0 || !event.isTrusted) return;
       button.setPointerCapture(event.pointerId);
@@ -107,11 +108,20 @@
     }
     input.oninput = () => input.setCustomValidity("");
     input.onkeydown = e => { if (e.key === "Enter") go(); };
+    let fullscreen;
     for (const [title, action] of [
       ["前往", go], ["后退", () => history.back()], ["前进", () => history.forward()],
-      ["刷新", () => location.reload()], ["全部功能与设置", () => location.assign("https://tools.autobackup.invalid/")], ["退出浏览器", () => location.assign("https://exit.autobackup.invalid/")], ["收起", () => {}]
+      ["刷新", () => location.reload()],
+      ["视频全屏", () => {
+        const video = window.__autoBackupVideo;
+        if (video?.state() === "fullscreen") video.exit();
+        else video?.enter(true);
+      }],
+      ["全部功能与设置", () => location.assign("https://tools.autobackup.invalid/__DOT_SESSION__")],
+      ["退出浏览器", () => location.assign("https://exit.autobackup.invalid/")], ["收起", () => {}]
     ]) {
       const item = document.createElement("button");
+      if (title === "视频全屏") fullscreen = item;
       item.textContent = title;
       item.style.cssText = "border:none;border-radius:12px;padding:12px;margin:3px;background:#125440;color:white;cursor:pointer";
       item.onclick = () => { if (action !== go) panel.close(); action(); };
@@ -120,6 +130,9 @@
     document.documentElement.append(panel);
     button.onclick = event => {
       if (dragged && event.detail !== 0) return;
+      const state = window.__autoBackupVideo?.state();
+      fullscreen.hidden = !state || state === "none";
+      fullscreen.textContent = state === "fullscreen" ? "退出全屏" : "视频全屏";
       input.value = location.href;
       input.setCustomValidity("");
       panel.showModal();
@@ -127,7 +140,7 @@
     };
     window.addEventListener("resize", restore);
     document.documentElement.appendChild(button);
-    restore();
+    applyAppearance({color:"__DOT_COLOR__", size:__DOT_SIZE__});
   }
   if (document.body) attach();
   else {

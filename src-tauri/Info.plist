@@ -3,7 +3,7 @@
 <plist version="1.0">
 <dict>
     <key>NSLocalNetworkUsageDescription</key>
-    <string>AutoBackup 需要访问本地网络，以发现和连接你选择的设备，互传文件和投屏。</string>
+    <string>AutoBackup 需要访问本地网络，以发现和连接你选择的设备，互传文件、投屏和预览局域网摄像头。</string>
     <key>NSBonjourServices</key>
     <array><string>_autobackup._tcp</string></array>
 </dict>

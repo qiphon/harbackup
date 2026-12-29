@@ -1,3 +1,4 @@
+import { backgroundTasks } from './manualBackup.mjs'
 import { writeLog } from './log.mjs'
 
 const mobileKey = 'backup.allowMobile'
@@ -5,7 +6,7 @@ const folderKey = 'backup.schedule.v1'
 const hour = 3600000
 const minute = 60000
 
-export function createScheduler(native, storage, invoke, sync) {
+export function createScheduler(native, storage, invoke, sync, tasks = backgroundTasks(native)) {
   let version = 0, next = 0, retries = 0, running = false, restored = false
   let schedule = {mode:'off',message:'请选择要定时备份的文件夹或相册项目。'}
   let missingGrant
@@ -81,10 +82,21 @@ export function createScheduler(native, storage, invoke, sync) {
       stop()
       await mutations
     } else if (!restored) await restore(folder)
-    if (enabled() && schedule.folder !== folder) stop()
+    if (enabled() && schedule.folder !== folder) {
+      // Only a confirmed settings change may retarget an existing grant.
+      if (mode === 'destination') {
+        resetTimer()
+        schedule = {...schedule,folder,lastUpload:undefined,lastCheck:undefined,message:'已更换网盘目录，等待检查。'}
+        remember()
+      } else stop()
+    }
     if (mode === 'allowMobile' || mode === 'wifiOnly') {
       storage.setItem(mobileKey,String(mode === 'allowMobile'))
       resetTimer()
+    } else if (mode === 'stopOnce') {
+      resetTimer()
+      next = Date.now()+hour
+      schedule.message = '已停止本次自动备份，下次检查将继续。'
     } else if (mode === 'check' && enabled() && !running) {
       next = retries = 0
     } else if (mode === 'pickFolder' || mode === 'pickMedia') {
@@ -109,7 +121,7 @@ export function createScheduler(native, storage, invoke, sync) {
       schedule = {...schedule,...update,message:media?'已移除相册选择。':'已移除文件夹。'}
       remember()
       await mutate(media ? 'forgetMedia' : 'forgetFolder')
-    } else if (mode && mode !== 'off' && mode !== 'check') throw '请通过系统选择器指定备份范围'
+    } else if (mode && mode !== 'off' && mode !== 'check' && mode !== 'destination') throw '请通过系统选择器指定备份范围'
     if (enabled() && !running && Date.now() >= next && !globalThis.document?.hidden) {
       const scan = run(folder)
       // ArkWeb must remain responsive to the user changing sources or network
@@ -136,7 +148,7 @@ export function createScheduler(native, storage, invoke, sync) {
       const items = await native('scanFolder',{includeMedia:!!schedule.mediaCount,includeFolder:!!schedule.treeName})
       await guard()
       if (items.length) {
-        background = await native('backupBegin').catch(()=>false) === true
+        background = await tasks.acquire()
         await guard()
         schedule.message = '正在检查其他云盘目标…'
         const extra = await sync?.(items, guard)
@@ -154,7 +166,7 @@ export function createScheduler(native, storage, invoke, sync) {
         await guard()
         schedule.message = '正在核对主盘备份版本…'
         try {
-          const page = await invoke('list_file_backups',{folder,offset})
+          const page = await invoke('list_file_backups',{folder,offset,forUpload:true},guard)
           for (const key of page.versions || []) versions.add(key)
           if (!page.has_more) break
         } catch {
@@ -201,7 +213,7 @@ export function createScheduler(native, storage, invoke, sync) {
         writeLog(storage,{event:'album_worker',state:error === 'wifi' || error === 'paused' ? 'paused' : 'error'})
       }
     } finally {
-      if (background) await native('backupEnd').catch(()=>{})
+      if (background) await tasks.release()
       running = false
     }
   }

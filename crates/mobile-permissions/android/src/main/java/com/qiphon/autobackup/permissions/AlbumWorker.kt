@@ -11,6 +11,7 @@ import android.net.Uri
 import android.provider.DocumentsContract
 import android.content.pm.PackageManager
 import android.os.Build
+import android.os.SystemClock
 import android.provider.MediaStore
 import androidx.work.*
 import app.tauri.annotation.InvokeArg
@@ -50,6 +51,14 @@ class AlbumOptions {
     var mode: String? = null
 }
 
+// Cancelling the current transfer must not cancel future hourly checks.
+class AlbumScheduleWorker(context: Context, params: WorkerParameters) : Worker(context, params) {
+    override fun doWork(): Result {
+        AlbumWorker.enqueue(applicationContext, ExistingWorkPolicy.KEEP)
+        return Result.success()
+    }
+}
+
 class AlbumWorker(context: Context, params: WorkerParameters) : Worker(context, params) {
     companion object {
         private const val PERIODIC = "album-periodic"
@@ -73,8 +82,14 @@ class AlbumWorker(context: Context, params: WorkerParameters) : Worker(context, 
 
         private fun schedule(c: Context) {
             hourly(c)
-            WorkManager.getInstance(c).enqueueUniqueWork(NOW, ExistingWorkPolicy.REPLACE,
-                OneTimeWorkRequest.Builder(AlbumWorker::class.java).setConstraints(network(c)).build())
+            enqueue(c, ExistingWorkPolicy.REPLACE)
+        }
+
+        fun enqueue(c: Context, policy: ExistingWorkPolicy) {
+            val generation = prefs(c).getString("generation", null) ?: return
+            WorkManager.getInstance(c).enqueueUniqueWork(NOW, policy,
+                OneTimeWorkRequest.Builder(AlbumWorker::class.java).setConstraints(network(c))
+                    .setInputData(workDataOf("generation" to generation)).build()).result.get()
         }
 
         private fun allowed(c: Context, mode: String): Boolean {
@@ -88,11 +103,11 @@ class AlbumWorker(context: Context, params: WorkerParameters) : Worker(context, 
         }
 
         private fun hourly(c: Context) {
-            val work = PeriodicWorkRequest.Builder(AlbumWorker::class.java, 1, TimeUnit.HOURS)
+            val work = PeriodicWorkRequest.Builder(AlbumScheduleWorker::class.java, 1, TimeUnit.HOURS)
                 .setConstraints(network(c)).setInitialDelay(1, TimeUnit.HOURS).build()
             WorkManager.getInstance(c).enqueueUniquePeriodicWork(PERIODIC,
                 ExistingPeriodicWorkPolicy.CANCEL_AND_REENQUEUE, work)
-            prefs(c).edit().putBoolean("hourly", true).apply()
+            prefs(c).edit().putBoolean("hourlyBatches", true).apply()
         }
 
         private fun release(c: Context, tree: String?) {
@@ -107,10 +122,29 @@ class AlbumWorker(context: Context, params: WorkerParameters) : Worker(context, 
             val manager = WorkManager.getInstance(c)
             manager.cancelUniqueWork(PERIODIC)
             manager.cancelUniqueWork(NOW)
+            synchronized(running) {
+                if (!running.get()) AlbumQueue.discard(c)
+            }
+        }
+
+        // A new destination invalidates upload checkpoints but keeps the local
+        // tree grant and media selection, including tree-only schedules.
+        internal fun changeDestination(c: Context, folder: String): Boolean {
+            val p = prefs(c)
+            if (!p.contains("generation") || p.getString("folder", null) == folder) return false
+            check(p.edit().putString("folder", folder)
+                .putString("generation", UUID.randomUUID().toString())
+                .putString("message", if (mobile(c)) "等待联网后扫描。" else "等待 Wi-Fi 后扫描。").commit())
+            return true
         }
 
         fun configure(c: Context, args: AlbumOptions, picked: Uri? = null): JSObject {
             val p = prefs(c)
+            if (args.mode == "destination" && changeDestination(c, args.folder)) schedule(c)
+            if (args.mode == "stopOnce") {
+                WorkManager.getInstance(c).cancelUniqueWork(NOW).result.get()
+                p.edit().putString("message", "已停止本次自动备份，下次检查将继续。").apply()
+            }
             val networkChange = args.mode == "allowMobile" || args.mode == "wifiOnly"
             if (networkChange) {
                 check(settings(c).edit().putBoolean("allowMobile", args.mode == "allowMobile").commit())
@@ -126,7 +160,7 @@ class AlbumWorker(context: Context, params: WorkerParameters) : Worker(context, 
                 "removeFolder", "off" -> null
                 else -> previous
             }
-            val mode = if (networkChange) null else when (args.mode) {
+            val mode = if (networkChange || args.mode == "stopOnce" || args.mode == "destination") null else when (args.mode) {
                 "pickFolder", "removeFolder" -> p.getString("mode", "off") ?: "off"
                 "mediaOff" -> "off"
                 else -> args.mode
@@ -145,8 +179,9 @@ class AlbumWorker(context: Context, params: WorkerParameters) : Worker(context, 
                 if (previous != tree) release(c, previous)
                 schedule(c)
             }
-            if (mode == null && p.contains("generation") && !p.getBoolean("hourly", false)) hourly(c)
+            if (mode == null && p.contains("generation") && !p.getBoolean("hourlyBatches", false)) hourly(c)
             return JSObject().apply {
+                put("running", running.get())
                 put("allowMobile", mobile(c))
                 put("lastCheck", p.getLong("lastCheck", 0L))
                 put("lastUpload", p.getLong("lastUpload", 0L))
@@ -161,6 +196,22 @@ class AlbumWorker(context: Context, params: WorkerParameters) : Worker(context, 
     }
 
     private external fun transfer(request: String): String
+    private val notice by lazy { AlbumNotification(applicationContext, id) }
+
+    // Called from Rust between hash and upload batches on the worker thread.
+    private fun onUploadProgress(bytes: Long): Boolean {
+        if (!valid() || !online()) return false
+        notice.advance(bytes)
+        return true
+    }
+
+    override fun onStopped() {
+        TransferHistory.stopped(applicationContext, stopReason)
+        if (generation != null && generation == p.getString("generation", null)) {
+            p.edit().putString("message", "本次自动备份已停止，未完成的文件将在下次检查时继续。").apply()
+        }
+        super.onStopped()
+    }
     private val p = prefs(applicationContext)
     private val generation = p.getString("generation", null)
     private val folder = p.getString("folder", null)
@@ -193,7 +244,12 @@ class AlbumWorker(context: Context, params: WorkerParameters) : Worker(context, 
     }
 
     override fun doWork(): Result {
-        if (!valid() || !running.compareAndSet(false, true)) return Result.retry()
+        if (!valid() || (inputData.getString("generation") ?: generation) != generation) return Result.success()
+        synchronized(running) {
+            if (!running.compareAndSet(false, true)) return Result.retry()
+        }
+        val started = SystemClock.elapsedRealtime()
+        var pending: AlbumQueue? = null
         try {
             if (!online()) return waiting()
             val c = applicationContext
@@ -281,10 +337,17 @@ class AlbumWorker(context: Context, params: WorkerParameters) : Worker(context, 
             val columns = arrayOf(MediaStore.MediaColumns._ID, MediaStore.MediaColumns.DISPLAY_NAME,
                 MediaStore.MediaColumns.DATE_MODIFIED, MediaStore.MediaColumns.SIZE)
             val resolver = c.contentResolver
+            val scope = "${checkNotNull(generation)}:$media"
+            val queue = AlbumQueue(c, scope)
+            pending = queue
+            var processed = 0
+            var total = 0
+            var transfers = 0
             var saved = 0
             var skipped = 0
             val database = File(c.noBackupFilesDir, "cloud-tasks.sqlite").absolutePath
-            fun upload(uri: Uri, name: String, version: String) {
+            fun upload(item: AlbumQueue.Item) {
+                val (_, uri, name, version) = item
                 check(valid())
                 val key = call("name") { put("name", name) }.getString("name")
                 val primary = token != null && !known.contains(key)
@@ -299,8 +362,10 @@ class AlbumWorker(context: Context, params: WorkerParameters) : Worker(context, 
                     } catch (_: Exception) { errors.add(target.getString("id")); failed++; false }
                 }
                 if (!primary && pending.isEmpty()) { skipped++; return }
-                report("后台上传 · 已完成 $saved · $name")
-                val file = File.createTempFile("album-", ".tmp", c.cacheDir)
+                report("后台上传 · 已处理 $processed/$total · $name")
+                notice.start(this, processed, total)
+                transfers++
+                val file = queue.staging()
                 fun send(block: () -> Unit) {
                     try {
                         check(valid())
@@ -311,12 +376,21 @@ class AlbumWorker(context: Context, params: WorkerParameters) : Worker(context, 
                 }
                 try {
                     checkNotNull(resolver.openInputStream(uri)).use { input ->
-                        file.outputStream().use { output -> input.copyTo(output) }
+                        file.outputStream().use { output ->
+                            val buffer = ByteArray(128 * 1024)
+                            while (true) {
+                                check(valid())
+                                val n = input.read(buffer)
+                                if (n < 0) break
+                                output.write(buffer, 0, n)
+                            }
+                        }
                     }
                     check(file.length() > 0)
                     if (primary) send {
                         call("upload") {
                             put("token", token); put("path", file.absolutePath); put("name", name)
+                            put("remote", item.remote); put("checkpoint", item.checkpoint.absolutePath)
                         }
                         known.add(key)
                     }
@@ -324,6 +398,7 @@ class AlbumWorker(context: Context, params: WorkerParameters) : Worker(context, 
                         if (CloudTargets.current(c, target.getString("id"))) send {
                             try {
                                 cloud("mirror", target, file)
+                                notice.advance(file.length())
                             } catch (e: Exception) {
                                 errors.add(target.getString("id"))
                                 throw e
@@ -337,50 +412,83 @@ class AlbumWorker(context: Context, params: WorkerParameters) : Worker(context, 
                     file.delete()
                 }
             }
-            val pending = mutableListOf<Triple<Uri, String, String>>()
-            fun collect(uri: Uri, name: String) {
-                check(valid())
-                val version = if (targets.isEmpty()) "" else runCatching {
-                    val fields = arrayOf(DocumentsContract.Document.COLUMN_LAST_MODIFIED,
-                        DocumentsContract.Document.COLUMN_SIZE)
-                    resolver.query(uri, fields, null, null, null)?.use {
-                        if (it.moveToFirst()) "${it.getLong(0)}:${it.getLong(1)}" else null
-                    }
-                }.getOrNull() ?: name
-                pending.add(Triple(uri, name, version))
-            }
-            report("正在检查本地文件…")
-            for (collection in collections) {
-                checkNotNull(resolver.query(collection, columns, null, null, null)).use { cursor ->
-                    while (cursor.moveToNext()) {
-                        if (!valid()) return Result.success()
-                        pending.add(Triple(ContentUris.withAppendedId(collection, cursor.getLong(0)),
-                            cursor.getString(1) ?: continue, "${cursor.getLong(2)}:${cursor.getLong(3)}"))
-                    }
-                }
-            }
-            if (tree != null) {
+            if (queue.total() == null) {
+                report("正在检查本地文件…")
                 try {
-                    walkDocuments(c, tree, ::collect)
+                    queue.scan(scope) { add ->
+                        for (collection in collections) {
+                            checkNotNull(resolver.query(collection, columns, null, null, null)).use { cursor ->
+                                while (cursor.moveToNext()) {
+                                    check(valid())
+                                    add(ContentUris.withAppendedId(collection, cursor.getLong(0)),
+                                        cursor.getString(1) ?: continue, "${cursor.getLong(2)}:${cursor.getLong(3)}")
+                                }
+                            }
+                        }
+                        if (tree != null) walkDocuments(c, tree) { uri, name ->
+                            check(valid())
+                            val version = if (targets.isEmpty()) name else runCatching {
+                                val fields = arrayOf(DocumentsContract.Document.COLUMN_LAST_MODIFIED,
+                                    DocumentsContract.Document.COLUMN_SIZE)
+                                resolver.query(uri, fields, null, null, null)?.use {
+                                    if (it.moveToFirst()) "${it.getLong(0)}:${it.getLong(1)}" else null
+                                }
+                            }.getOrNull() ?: name
+                            add(uri, name, version)
+                        }
+                    }
                 } catch (_: SecurityException) {
-                    report("文件夹权限已失效，请重新选择文件夹。")
+                    report("访问权限已失效，请检查相册权限或重新选择文件夹。")
                     return Result.success()
                 }
+                if (valid() && (media || mode == "off")) p.edit().putLong("lastCheck", System.currentTimeMillis()).apply()
+            }
+            total = checkNotNull(queue.total())
+            processed = total - queue.remaining()
+            var interrupted = false
+            val initial = processed
+            // Read bounded pages. A large album of already-backed-up photos
+            // shouldn't schedule another worker (and cloud listing) per page.
+            batch@ while (!interrupted) {
+                val items = queue.batch()
+                if (items.isEmpty()) break
+                for (item in items) {
+                    check(valid())
+                    if (!online()) return waiting()
+                    if ((processed > initial || transfers > 0) &&
+                        batchFull(transfers, SystemClock.elapsedRealtime() - started)) break@batch
+                    val before = failed
+                    val uploaded = saved
+                    val ignored = skipped
+                    upload(item)
+                    check(valid())
+                    if (!online()) return waiting()
+                    val success = failed == before
+                    queue.complete(item, success, saved - uploaded, skipped - ignored)
+                    if (success) processed++ else interrupted = true
+                }
             }
             if (!valid()) return Result.success()
-            if (media || mode == "off") p.edit().putLong("lastCheck", System.currentTimeMillis()).apply()
-            for ((uri, name, version) in pending) {
-                if (!online()) return waiting()
-                upload(uri, name, version)
+            if (queue.remaining() > 0) {
+                report("自动备份 · 已处理 $processed/$total · ${if (interrupted) "有文件待重试" else "等待下一批"}")
+                if (interrupted && processed == initial) {
+                    if (runAttemptCount < 2) return Result.retry()
+                    // Inaccessible/deleted files must not block discovery of new media.
+                    queue.clear()
+                    report("部分文件未完成，下次检查时重新扫描。")
+                    return Result.success()
+                }
+                enqueue(c, ExistingWorkPolicy.APPEND_OR_REPLACE)
+                return Result.success()
             }
-            if (!online()) return waiting()
-            if (!valid()) return Result.success()
+            val (uploaded, ignored) = queue.totals()
+            queue.clear()
             for (target in targets) {
                 val id = target.getString("id")
                 CloudTargets.status(c, id, if (id in errors) "有文件未完成，将重试" else "上次扫描完成")
             }
             val warning = if (!media && mode != "off") " · 缺少相册权限" else ""
-            report("上次自动备份 · 上传 $saved · 跳过 $skipped · 失败 $failed$warning")
+            report("上次自动备份 · 上传 $uploaded · 跳过 $ignored · 失败 $failed$warning")
             return if (failed > 0 && runAttemptCount < 2) Result.retry() else Result.success()
         } catch (_: Exception) {
             if (!online()) return waiting()
@@ -390,7 +498,14 @@ class AlbumWorker(context: Context, params: WorkerParameters) : Worker(context, 
             report("无法加载备份组件，请重新打开应用。")
             return Result.failure()
         } finally {
-            running.set(false)
+            try {
+                pending?.close()
+            } finally {
+                synchronized(running) {
+                    running.set(false)
+                    if (!p.contains("generation")) AlbumQueue.discard(applicationContext)
+                }
+            }
         }
     }
 }

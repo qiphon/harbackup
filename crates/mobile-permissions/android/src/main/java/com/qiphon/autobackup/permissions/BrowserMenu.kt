@@ -7,6 +7,7 @@ import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.view.Gravity
 import android.view.KeyEvent
+import android.view.View
 import android.view.inputmethod.EditorInfo
 import android.webkit.WebView
 import android.widget.*
@@ -73,7 +74,8 @@ class ProgressArgs {
     lateinit var notice: String
 }
 
-internal class BrowserMenu(private val host: Activity, private val web: WebView, private val browser: Dialog, private val args: BrowserArgs) {
+internal class BrowserMenu(private val host: Activity, private val web: WebView, private val browser: Dialog,
+                           private val args: BrowserArgs, private val television: Boolean) {
     private val green = Color.parseColor("#105442")
     private fun dp(n: Int) = (n * host.resources.displayMetrics.density).toInt()
     private fun tile(color: Int, radius: Int) = GradientDrawable().apply {
@@ -153,7 +155,6 @@ internal class BrowserMenu(private val host: Activity, private val web: WebView,
         control.apply {
             text = "•••"
             contentDescription = "浏览器操作"
-            setTextColor(Color.WHITE)
             textSize = 17f
 
             setPadding(0, 0, 0, 0)
@@ -161,32 +162,67 @@ internal class BrowserMenu(private val host: Activity, private val web: WebView,
             elevation = dp(7).toFloat()
             setOnClickListener { show() }
         }
+        if (television) enableRemote()
     }
-    private var remote = false
+
     private fun menuKey(code: Int) = code == KeyEvent.KEYCODE_SETTINGS || code == KeyEvent.KEYCODE_MENU
 
-    fun enableRemote() {
-        remote = true
+    private fun enableRemote() {
+        // Focus starts in the page. Offer the dot when the D-pad reaches the right edge.
         button.isFocusable = false
+        button.setOnFocusChangeListener { view, focused ->
+            view.scaleX = if (focused) 1.2f else 1f
+            view.scaleY = view.scaleX
+            (view.background as? GradientDrawable)?.setStroke(if (focused) dp(4) else 0, Color.rgb(25, 130, 255))
+        }
         browser.setOnKeyListener { _, code, event ->
+            if (!button.isShown || panel != null || confirming || event.isCtrlPressed || event.isAltPressed ||
+                event.isShiftPressed || event.isMetaPressed) return@setOnKeyListener false
             if (menuKey(code)) {
                 if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) show()
                 return@setOnKeyListener true
             }
-            if (panel != null || confirming || event.isCtrlPressed || event.isAltPressed) return@setOnKeyListener false
-            val script = args.remoteNavigation ?: return@setOnKeyListener false
-            val step = when (code) {
-                KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_DPAD_LEFT -> -1
-                KeyEvent.KEYCODE_DPAD_DOWN, KeyEvent.KEYCODE_DPAD_RIGHT -> 1
-                KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER,
-                KeyEvent.KEYCODE_BUTTON_A -> 0
+            val key = when (code) {
+                KeyEvent.KEYCODE_DPAD_UP -> "ArrowUp"
+                KeyEvent.KEYCODE_DPAD_DOWN -> "ArrowDown"
+                KeyEvent.KEYCODE_DPAD_LEFT -> "ArrowLeft"
+                KeyEvent.KEYCODE_DPAD_RIGHT -> "ArrowRight"
+                KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER,
+                KeyEvent.KEYCODE_NUMPAD_ENTER, KeyEvent.KEYCODE_BUTTON_A -> "Enter"
                 else -> return@setOnKeyListener false
             }
-            if (event.action == KeyEvent.ACTION_DOWN && (step != 0 || event.repeatCount == 0)) {
+            if (event.action == KeyEvent.ACTION_DOWN && (key != "Enter" || event.repeatCount == 0)) {
+                if (button.hasFocus()) {
+                    if (key == "Enter") show() else {
+                        button.isFocusable = false
+                        web.requestFocus()
+                    }
+                    return@setOnKeyListener true
+                }
                 web.requestFocus()
-                web.evaluateJavascript("$script($step)", null)
+                val down = KeyEvent(event)
+                web.evaluateJavascript("${args.remoteNavigation}('$key')") { handled ->
+                    if (handled == "\"menu\"" && button.isShown && panel == null) {
+                        button.isFocusableInTouchMode = true
+                        button.requestFocus()
+                    } else if (handled != "true" && web.isShown && panel == null) {
+                        // Keep native text editing, media controls and page scrolling available.
+                        web.dispatchKeyEvent(down)
+                        web.dispatchKeyEvent(KeyEvent.changeAction(down, KeyEvent.ACTION_UP))
+                    }
+                }
             }
             true
+        }
+    }
+
+    private fun View.remoteFocus() {
+        if (!television) return
+        isFocusable = true
+        setOnFocusChangeListener { view, focused ->
+            view.foreground = if (focused) tile(Color.TRANSPARENT, 14).apply {
+                setStroke(dp(4), Color.rgb(25, 130, 255))
+            } else null
         }
     }
 
@@ -267,6 +303,7 @@ internal class BrowserMenu(private val host: Activity, private val web: WebView,
             imeOptions = EditorInfo.IME_ACTION_GO
             setText(web.url.orEmpty())
             setSelectAllOnFocus(true)
+            remoteFocus()
             hint = "输入网址"
             textSize = 16f
             setTextColor(Color.BLACK)
@@ -298,11 +335,19 @@ internal class BrowserMenu(private val host: Activity, private val web: WebView,
             background = tile(if (primary) green else Color.parseColor("#E5F2ED"), 14)
             setPadding(0, 0, 0, 0)
             setOnClickListener { run() }
+            remoteFocus()
         }
         body.addView(LinearLayout(host).apply {
             addView(address, LinearLayout.LayoutParams(0, dp(50), 1f))
             addView(action("前往", true) { go() }, LinearLayout.LayoutParams(dp(68), dp(50)).apply { leftMargin = dp(8) })
         })
+        val video = action("视频全屏") {
+            sheet.dismiss()
+            web.evaluateJavascript("window.__autoBackupVideo && (window.__autoBackupVideo.exit() || window.__autoBackupVideo.enter())") { ok ->
+                if (ok != "true" && browser.isShowing) Toast.makeText(host, "未找到可全屏的视频", Toast.LENGTH_SHORT).show()
+            }
+        }.apply { visibility = View.GONE }
+        body.addView(video, LinearLayout.LayoutParams(-1, dp(48)).apply { topMargin = dp(8) })
         body.addView(action("扫一扫") { sheet.dismiss(); scan() },
             LinearLayout.LayoutParams(-1, dp(48)).apply { topMargin = dp(8) })
         body.addView(status)
@@ -340,6 +385,7 @@ internal class BrowserMenu(private val host: Activity, private val web: WebView,
             val input = EditText(host).apply {
                 setText(initial)
                 setSelectAllOnFocus(true)
+            remoteFocus()
                 setSingleLine(true)
                 filters = arrayOf(android.text.InputFilter.LengthFilter(120))
                 hint = "书签名称"
@@ -403,6 +449,7 @@ internal class BrowserMenu(private val host: Activity, private val web: WebView,
                     val domain = Uri.parse(item.url).host ?: item.url
                     val name = item.title.ifBlank { domain }
                     val row = LinearLayout(host).apply {
+                        remoteFocus()
                         gravity = Gravity.CENTER_VERTICAL
                         setPadding(dp(4), dp(10), dp(4), dp(10))
                         setOnClickListener {
@@ -478,17 +525,18 @@ internal class BrowserMenu(private val host: Activity, private val web: WebView,
         body.addView(action("退出浏览器", true) { sheet.dismiss(); browser.dismiss() },
             LinearLayout.LayoutParams(-1, dp(50)).apply { topMargin = dp(12) })
         sheet.setContentView(ScrollView(host).apply { addView(body) })
-        if (remote) {
-            sheet.setOnKeyListener { _, code, event ->
-                if (!menuKey(code)) return@setOnKeyListener false
-                if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) sheet.dismiss()
-                true
-            }
+        if (television) sheet.setOnKeyListener { _, code, event ->
+            if (!menuKey(code)) return@setOnKeyListener false
+            if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) sheet.dismiss()
+            true
         }
         sheet.setOnDismissListener {
             body.removeView(status)
             panel = null
-            if (remote && browser.isShowing) web.requestFocus()
+            if (television && browser.isShowing) {
+                button.isFocusable = false
+                web.requestFocus()
+            }
         }
         sheet.setCanceledOnTouchOutside(true)
         sheet.window?.apply {
@@ -499,6 +547,13 @@ internal class BrowserMenu(private val host: Activity, private val web: WebView,
         }
         sheet.show()
         sheet.window?.setLayout(-1, -2)
+        web.evaluateJavascript("window.__autoBackupVideo && window.__autoBackupVideo.state()") { state ->
+            if (panel === sheet && sheet.isShowing && state in listOf("\"video\"", "\"fullscreen\"")) {
+                if (state == "\"fullscreen\"") video.text = "退出全屏"
+                video.visibility = View.VISIBLE
+                if (television && address.hasFocus()) video.requestFocus()
+            }
+        }
     }
 }
 

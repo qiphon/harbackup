@@ -48,6 +48,7 @@ pub struct Snapshot {
     auto_paired: Vec<Device>,
     #[cfg(any(windows, target_os = "macos"))]
     input_preferences: std::collections::HashMap<String, Option<autobackup_lan::sharing::trust::InputPreference>>,
+    keyboard_request: Option<String>,
     connections: Vec<Connection>,
     clipboard: Option<String>,
     error: Option<String>,
@@ -161,6 +162,9 @@ pub(crate) async fn start(app: AppHandle, name: Option<String>, local_ip: Option
 }
 
 async fn advertise(app: &AppHandle, session: Session, interface: &network::Interface, name: String, automatic: bool) -> Result<Active, String> {
+    // Covers both initial sharing and replacing the listener on another interface.
+    #[cfg(target_os = "android")]
+    crate::android_transfer::protect_lan(app, &session).await?;
     let ip = interface.ip;
     let sharing = session.sharing.as_ref().ok_or("共享未开启")?;
     let file = known_devices::path(app)?;
@@ -224,9 +228,17 @@ async fn advertise(app: &AppHandle, session: Session, interface: &network::Inter
 
 #[tauri::command]
 pub async fn lan_sharing_stop(app: AppHandle) -> Result<(), String> {
+    stop_session(app, None).await
+}
+
+pub(crate) async fn stop_session(app: AppHandle, expected: Option<&str>) -> Result<(), String> {
     let state = app.state::<Nearby>();
     let mut active = state.0.lock().await;
+    if expected.is_some_and(|url| active.as_ref().is_none_or(|a| a.session.url != url)) {
+        return Ok(());
+    }
     active.take();
+    crate::input::stop(&app, None).await;
     let saved = known_devices::set_resume(&app,false,None);
     #[cfg(any(windows, target_os = "macos"))]
     let saved = saved.and_then(|_| autobackup_lan::sharing::trust::clear_input(&known_devices::trust_path(&app)?));
@@ -318,6 +330,7 @@ pub async fn lan_sharing_status(app: AppHandle) -> Result<Snapshot, String> {
         reconnecting: sharing.reconnecting().await,
         devices,
         error: trust_error.or(error).or_else(|| active.discovery_error.clone()),
+        keyboard_request: sharing.keyboard_request().await,
         connections: sharing.connections().await,
         clipboard: sharing.received_clipboard().await,
     })
@@ -374,6 +387,7 @@ pub async fn lan_sharing_connect(
 
 #[tauri::command]
 pub async fn lan_sharing_disconnect(app: AppHandle, link: String) -> Result<(), String> {
+    crate::input::stop(&app, Some(&link)).await;
     let sharing = shared(&app).await?;
     #[cfg(any(windows, target_os = "macos"))]
     let saved = match sharing.input_preferences().await {
@@ -473,6 +487,13 @@ mod name_tests {
     }
 }
 
+pub(crate) async fn session_files(app: &AppHandle) -> Result<(std::sync::Arc<autobackup_lan::sharing::Sharing>, tokio::sync::watch::Receiver<bool>), String> {
+    let slot = app.state::<Nearby>();
+    let guard = slot.0.lock().await;
+    let session = &guard.as_ref().ok_or("局域网共享已关闭。")?.session;
+    Ok((session.sharing.clone().ok_or("请先开启共享。")?, session.shutdown_signal()))
+}
+
 pub(crate) async fn shared(app: &AppHandle) -> Result<std::sync::Arc<autobackup_lan::sharing::Sharing>, String> {
     let state = app.state::<Nearby>();
     let active = state.0.lock().await;
@@ -522,18 +543,27 @@ pub async fn browser_file_start(
 pub async fn browser_file_chunk(
     window: tauri::WebviewWindow, request: tauri::ipc::Request<'_>,
 ) -> Result<(), String> {
-    append_chunk(window, request, false).await
+    append_chunk(window, request, Destination::Room).await
 }
 
 #[tauri::command]
 pub async fn peer_file_chunk(
     window: tauri::WebviewWindow, request: tauri::ipc::Request<'_>,
 ) -> Result<(), String> {
-    append_chunk(window, request, true).await
+    append_chunk(window, request, Destination::Peer).await
 }
 
+#[tauri::command]
+pub async fn library_file_chunk(
+    window: tauri::WebviewWindow, request: tauri::ipc::Request<'_>,
+) -> Result<(), String> {
+    append_chunk(window, request, Destination::Library).await
+}
+
+enum Destination { Room, Peer, Library }
+
 async fn append_chunk(
-    window: tauri::WebviewWindow, request: tauri::ipc::Request<'_>, paired: bool,
+    window: tauri::WebviewWindow, request: tauri::ipc::Request<'_>, target: Destination,
 ) -> Result<(), String> {
     if window.label() != "main" { return Err("仅主窗口可发送文件。".into()); }
     let headers = request.headers();
@@ -552,10 +582,10 @@ async fn append_chunk(
         _ => return Err("不支持的文件分片。".into()),
     };
     let sharing = shared(window.app_handle()).await?;
-    if paired {
-        sharing.upload_chunk(id, offset, bytes).await
-    } else {
-        sharing.room.append_file(id, offset, bytes).await
+    match target {
+        Destination::Peer => sharing.upload_chunk(id, offset, bytes).await,
+        Destination::Room => sharing.room.append_file(id, offset, bytes).await,
+        Destination::Library => sharing.library_append(id, offset, bytes).await,
     }
 }
 

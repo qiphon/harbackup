@@ -12,6 +12,8 @@ pub async fn backup_permissions(
             #[cfg(target_os = "android")]
             "request_background" => "requestBackground",
             #[cfg(target_os = "android")]
+            "request_notifications" => "requestNotifications",
+            #[cfg(target_os = "android")]
             "request_overlay" => "requestOverlay",
             #[cfg(target_os = "android")]
             "request_all_files" => "requestAllFiles",

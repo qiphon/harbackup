@@ -1,6 +1,12 @@
 #[cfg(target_os = "android")]
 mod album_worker;
 #[cfg(target_os = "android")]
+mod android_transfer;
+#[cfg(target_os = "android")]
+mod android_upload;
+#[cfg(target_os = "android")]
+mod android_lan;
+#[cfg(target_os = "android")]
 mod cloud_targets;
 mod auth_storage;
 mod baidu_auth;
@@ -10,6 +16,7 @@ mod bt_engine;
 mod bt;
 mod config_backup;
 mod cast;
+mod camera;
 #[cfg(desktop)]
 mod pointer;
 #[cfg(desktop)]
@@ -18,6 +25,12 @@ mod drive;
 mod file_backup;
 mod lan;
 mod lan_sharing;
+mod lan_library;
+mod input;
+#[cfg(desktop)]
+mod input_desktop;
+#[cfg(desktop)]
+mod input_edge;
 mod known_devices;
 #[cfg(any(target_os = "macos", all(test, target_os = "linux")))]
 mod mac_folder;
@@ -109,7 +122,9 @@ pub fn run() {
         .manage(update::Updater::default())
         .manage(config_backup::ConfigUpload::default())
         .manage(lan::Transfer::default())
+        .manage(input::Input::default())
         .manage(cast::Cast::default())
+        .manage(camera::Preview::default())
         .manage(lan_sharing::Nearby::default())
         .invoke_handler(tauri::generate_handler![
             windows_admin_status,
@@ -157,7 +172,6 @@ pub fn run() {
             drive::drive_delete,
             drive::drive_download,
             drive::drive_preview,
-            drive::drive_cache_video,
             #[cfg(target_os = "android")]
             drive::drive_native_video,
             drive::drive_close,
@@ -175,7 +189,23 @@ pub fn run() {
             #[cfg(target_os = "android")]
             file_backup::android::upload_backup_file,
             #[cfg(target_os = "android")]
+            file_backup::android::upload_backup_batch,
+            #[cfg(target_os = "android")]
+            android_transfer::stop_manual_backup,
+            #[cfg(target_os = "android")]
             file_backup::android::download_backup_file,
+            #[cfg(target_os = "android")]
+            android_lan::pick_lan_files,
+            #[cfg(target_os = "android")]
+            android_lan::send_lan_files,
+            #[cfg(target_os = "android")]
+            android_lan::cancel_lan_files,
+            #[cfg(target_os = "android")]
+            android_lan::preview_lan_file,
+            camera::camera_discover,
+            camera::camera_open,
+            camera::camera_frame,
+            camera::camera_stop,
             lan::lan_start,
             lan::lan_stop,
             lan::lan_status,
@@ -183,10 +213,21 @@ pub fn run() {
             lan::lan_send,
             lan::lan_image_preview,
             lan::lan_download,
+            lan::lan_web_messages,
+            lan::lan_web_send,
+            lan::lan_web_begin,
+            lan::lan_web_append,
             known_devices::lan_resume,
             known_devices::restore_lan_devices,
             known_devices::forget_lan_device,
             known_devices::disable_auto_pair,
+            lan_library::lan_library,
+            lan_library::library_file_start,
+            lan_sharing::library_file_chunk,
+            lan_library::library_file_finish,
+            lan_library::lan_library_remote,
+            lan_library::lan_library_preview,
+            lan_library::lan_library_save,
             lan_sharing::browser_room,
             lan_sharing::peer_file_start,
             lan_sharing::peer_file_chunk,
@@ -208,6 +249,17 @@ pub fn run() {
             lan_sharing::lan_send_message,
             lan_sharing::lan_sharing_clipboard,
             #[cfg(desktop)]
+            input_edge::edge_open,
+            #[cfg(desktop)]
+            input_edge::edge_cross,
+            #[cfg(desktop)]
+            input_edge::edge_close,
+            input::input_allow,
+            input::input_status,
+            input::input_revoke,
+            input::input_send,
+            input::input_settings,
+            #[cfg(desktop)]
             cast::open_cast_window,
             #[cfg(desktop)]
             cast::cast_window_peers,
@@ -223,6 +275,8 @@ pub fn run() {
             pointer::mouse_position,
             #[cfg(target_os = "macos")]
             pointer::mouse_show_error,
+            #[cfg(target_os = "macos")]
+            pointer::mouse_gesture_access,
             #[cfg(target_os = "macos")]
             pointer::mouse_stream,
             #[cfg(desktop)]

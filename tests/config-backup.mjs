@@ -12,8 +12,8 @@ function setup() {
   const calls = [];
   const ctx = {
     status: { value: "connected" }, backupRunning: { value: false }, backupRequested: false,
-    backupPath: {}, backupError: {}, backupFolder: { value: "AutoBackup" },
-    savedPreferences: () => undefined, saveBackupFolder() {}, savedHomepage: () => "https://example.org/",
+    backupPath: {}, backupError: {}, savedBackupFolder: { value: "AutoBackup" },
+    savedPreferences: () => undefined, saveBackupFolder() { return true; }, savedHomepage: () => "https://example.org/",
     updateBookmarks: async () => [item],
     invoke: async (cmd, args) => { calls.push([cmd, args]); return "ok"; },
   };

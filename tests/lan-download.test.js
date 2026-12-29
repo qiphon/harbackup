@@ -8,7 +8,7 @@ vi.mock("../src/LanSharing.vue", () => ({ default: { template: "<div/>" } }));
 
 it("uses the native clipboard for a temporary link when browser clipboard access is unavailable", async () => {
   const link="http://192.168.1.4:51112/"+"1".repeat(32);
-  invoke.mockImplementation(async cmd=>cmd==="lan_status"?link:[]);
+  invoke.mockImplementation(async cmd=>cmd==="lan_status"?link:cmd==="lan_web_messages"?{messages:[],connected:false}:[]);
   vi.stubGlobal("__TAURI_INTERNALS__", {});
   document.documentElement.classList.add("tv");
   const view=mount(LanTransfer);
@@ -17,7 +17,7 @@ it("uses the native clipboard for a temporary link when browser clipboard access
     await view.get(".link-row button").trigger("click");
     await flushPromises();
     expect(invoke).toHaveBeenCalledWith("copy_lan_text",{text:link});
-    expect(view.get('[role="status"]').text()).toContain("已复制接收链接");
+    expect(view.get('p[role="status"]').text()).toContain("已复制接收链接");
   } finally {
     view.unmount();
     vi.unstubAllGlobals();

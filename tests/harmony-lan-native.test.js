@@ -33,10 +33,11 @@ function socket(){
 // Run the actual ArkTS worker, main-thread bridge and JS protocol together.
 // Replace only Harmony system APIs. No network, device or real files needed.
 const cleanup=[]
-function setup({mdns,udp=true,listen}={}){
-  const events=[],workers=[],servers=[],files=new Map(),store=new Map()
+function setup({mdns,udp=true,listen,cached=[],background}={}){
+  const events=[],workers=[],servers=[],files=new Map(cached),store=new Map()
   const fs={
     OpenMode:{CREATE:1,WRITE_ONLY:2,TRUNC:4},
+    listFile:async dir=>[...files.keys()].filter(path=>path.startsWith(dir+'/')).map(path=>path.slice(dir.length+1)),
     openSync:vi.fn(path=>{files.set(path,0);return {fd:path}}),
     closeSync:vi.fn(),
     writeSync:vi.fn((fd,data)=>{
@@ -97,7 +98,7 @@ function setup({mdns,udp=true,listen}={}){
   const lan=new Lan(controller,{cacheDir:'/cache',filesDir:'/saved'})
   const native=async(_,args)=>lan.perform(args)
   const storage={getItem:key=>store.get(key),setItem:(k,v)=>store.set(k,v),removeItem:key=>store.delete(key)}
-  const {invoke}=createLan(native,storage,()=>[],()=>'A')
+  const {invoke}=createLan(native,storage,()=>[],()=>'A',background)
   cleanup.push(()=>invoke('lan_sharing_stop'))
   return {events,workers,servers,files,fs,invoke,
     start:localIp=>invoke('lan_sharing_start',{localIp,name:'A'}),
@@ -297,4 +298,73 @@ it('removes partial files on expiry, link rotation and shutdown and can bind new
   await invoke('lan_sharing_stop')
   await start(local)
   expect(servers.map(s=>s.address)).toEqual([local,'10.0.0.2',local])
+})
+
+it('cleans only old session caches before a listener starts, retaining receipts and unrelated files',async()=>{
+  const name='lan-'+'c'.repeat(32)
+  const keep=[['/saved/'+name,42],['/cache/web-other',7],['/cache/lan-note',1]]
+  const {start,files}=setup({cached:[['/cache/'+name,12],...keep]})
+  await start()
+  expect([...files]).toEqual(keep)
+})
+
+it('serves isolated chats and receives files through the active one-time QR link', async()=>{
+  const {invoke,open}=setup()
+  const link=await invoke('lan_start')
+  const path=new URL(link).pathname
+  const request=async (method,resource,body='')=>{
+    const peer=open()
+    peer.receive(method+' '+resource+' HTTP/1.1\r\nHost: '+local+':45873\r\nContent-Type: application/json\r\nContent-Length: '+Buffer.byteLength(body)+'\r\n\r\n'+body)
+    await vi.waitFor(()=>expect(peer.close).toHaveBeenCalled())
+    return Buffer.concat(peer.send.mock.calls.map(([row])=>Buffer.from(row.data))).toString()
+  }
+  expect(await request('GET',path)).toContain('网页分享 · AutoBackup')
+  expect(await request('PUT',path+'/messages',JSON.stringify({kind:'clipboard',text:'你好'}))).toMatch(/^HTTP\/1.1 201/)
+  await invoke('lan_web_send',{link,kind:'chat',text:'收到'})
+  const http=await request('GET',path+'/messages?after=1')
+  expect(JSON.parse(http.split('\r\n\r\n')[1])).toMatchObject([{seq:2,from:'app',kind:'chat',text:'收到'}])
+  expect(await request('PUT',path+'/files/web.txt','abc')).toMatch(/^HTTP\/1.1 201/)
+  const {connected,messages}=await invoke('lan_web_messages',{link,after:0})
+  expect(connected).toBe(true)
+  expect(messages).toMatchObject([{seq:1,from:'web',text:'你好'},{seq:2,from:'app'},{seq:3,kind:'file',text:'web.txt',bytes:3}])
+  expect(await request('GET',path+'/downloads/'+messages[2].id)).toMatch(/^HTTP\/1.1 404/)
+  const next=await invoke('lan_start')
+  await expect(invoke('lan_web_messages',{link,after:0})).rejects.toBeTruthy()
+  expect((await invoke('lan_web_messages',{link:next,after:0})).messages).toEqual([])
+  expect(await request('GET',path+'/messages?after=0')).not.toMatch(/^HTTP\/1.1 200/)
+})
+
+it('requests transfer time only for authorized active uploads, releasing on close or session stop',async()=>{
+  const background={acquire:vi.fn(async()=>true),release:vi.fn(async()=>{})}
+  const {open,invoke,start}=setup({background})
+  await start()
+  const {browser_code:code}=await invoke('lan_sharing_status')
+  open().receive(room('wrong',42))
+  open().receive(room(code,0))
+  const peer=open()
+  expect(background.acquire).not.toHaveBeenCalled()
+  peer.receive(room(code,8)+'abc')
+  await vi.waitFor(()=>expect(background.acquire).toHaveBeenCalledOnce())
+  expect(background.release).not.toHaveBeenCalled()
+  peer.emit('close')
+  await vi.waitFor(()=>expect(background.release).toHaveBeenCalledOnce())
+  open().receive(room(code,3)+'abc')
+  await vi.waitFor(()=>expect(background.release).toHaveBeenCalledTimes(2))
+  open().receive(room(code,8)+'abc')
+  await vi.waitFor(()=>expect(background.acquire).toHaveBeenCalledTimes(3))
+  await invoke('lan_sharing_stop')
+  expect(background.release).toHaveBeenCalledTimes(3)
+})
+
+it('releases active receive tasks when the listener worker exits without a socket close event',async()=>{
+  const background={acquire:vi.fn(async()=>true),release:vi.fn(async()=>{})}
+  const {open,invoke,start,workers}=setup({background})
+  await start()
+  const {browser_code:code}=await invoke('lan_sharing_status')
+  open().receive(room(code,8)+'abc')
+  await vi.waitFor(()=>expect(background.acquire).toHaveBeenCalledOnce())
+  workers[0].onerror()
+  await vi.waitFor(()=>expect(background.release).toHaveBeenCalledOnce())
+  await invoke('lan_sharing_stop')
+  expect(background.release).toHaveBeenCalledOnce()
 })

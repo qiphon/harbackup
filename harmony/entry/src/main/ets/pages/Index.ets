@@ -2,6 +2,7 @@ import { downloadDriveFile } from './DriveDownload';
 import { MediaRanges } from './MediaRanges';
 import { pasteboard } from '@kit.BasicServicesKit';
 import { Torrent } from './Torrent';
+import { Camera } from './Camera';
 import { TorrentFiles } from './TorrentFiles';
 import { cloudRequest, CloudArgs } from './Cloud';
 import { Lan } from './Lan';
@@ -14,13 +15,15 @@ import { webview } from '@kit.ArkWeb';
 import { common } from '@kit.AbilityKit';
 import { Downloads } from './Downloads';
 import { BrowserMenu } from './BrowserMenu';
-import { bookmarkHead, menuRequest } from './BrowserTools';
+import { photoAccessHelper } from '@kit.MediaLibraryKit';
+import { bookmarkHead, dotForeground, menuRequest, videoControl } from './BrowserTools';
 import { http, connection } from '@kit.NetworkKit';
 import { picker, fileIo as fs } from '@kit.CoreFileKit';
 import { util, buffer } from '@kit.ArkTS';
 import { cryptoFramework } from '@kit.CryptoArchitectureKit';
 
 const CHUNK = 4 * 1024 * 1024;
+interface DirectoryError { errno?: number; error_code?: number }
 interface Args extends CloudArgs {
   checksum?: string;
   config?: boolean;
@@ -47,6 +50,7 @@ function utf8(text: string): Uint8Array {
 }
 
 class Bridge {
+  camera: Camera = new Camera();
   private torrent: Torrent = new Torrent();
   private torrentFiles: TorrentFiles;
   private backups: BackupSources;
@@ -175,6 +179,14 @@ class Bridge {
         if (result.responseCode === 429) return JSON.stringify({ error: 'slow_down' });
         if (result.responseCode === 400) return result.result;
       }
+      // Let the guarded uploader decide whether to create a missing parent.
+      // A bare HTTP 404, permission denial or unexpected body is never enough.
+      if (a.url.startsWith('https://pan.baidu.com/rest/2.0/xpan/file?') &&
+        [400, 404, 409].includes(result.responseCode) && typeof result.result === 'string') {
+        const error = JSON.parse(result.result) as DirectoryError;
+        const code = error.errno || error.error_code || 0;
+        if ([-9, -8, 31066, 31061].includes(code)) return result.result;
+      }
       if (result.responseCode !== 200) throw new Error('http');
       return result.result;
     } finally { client.destroy(); }
@@ -190,6 +202,7 @@ class Bridge {
       case 'saveUpdate': return this.updates.save({ name: a.name, url: a.url, size: a.size, checksum: a.checksum });
       case 'updateProgress': return this.updates.progress;
       case 'cancelUpdate': return this.updates.cancel();
+      case 'camera': return this.camera.perform(a);
       case 'torrent': return this.torrent.perform(a);
       case 'btFile': return this.torrentFiles.perform(a);
       case 'lan': return this.lan.perform(a);
@@ -385,7 +398,16 @@ struct Index {
     } catch { /* Cancelled or no active browser. */ }
   }
 
-  private selectWebFiles(event: OnShowFileSelectorEvent): boolean {
+  private selectWebFiles(event: OnShowFileSelectorEvent, local: boolean = false): boolean {
+    if (local && event.fileSelector.getAcceptType().includes('image/*')) {
+      const photos = new photoAccessHelper.PhotoSelectOptions();
+      photos.MIMEType = photoAccessHelper.PhotoViewMIMETypes.IMAGE_TYPE;
+      photos.maxSelectNumber = event.fileSelector.getMode() === FileSelectorMode.FileOpenMultipleMode ? 100 : 1;
+      new photoAccessHelper.PhotoViewPicker().select(photos)
+        .then((result: photoAccessHelper.PhotoSelectResult) => event.result.handleFileList(result.photoUris))
+        .catch(() => event.result.handleFileList([]));
+      return true;
+    }
     const options = new picker.DocumentSelectOptions();
     options.maxSelectNumber = event.fileSelector.getMode() === FileSelectorMode.FileOpenMultipleMode ? 100 : 1;
     new picker.DocumentViewPicker(getContext(this) as common.UIAbilityContext).select(options)
@@ -400,6 +422,7 @@ struct Index {
   }
 
   aboutToDisappear(): void {
+    this.bridge.camera.stop();
     clearInterval(this.progressTimer);
   }
 
@@ -433,11 +456,18 @@ struct Index {
       this.pageUrl = url;
     });
 
+  private async browserBack(): Promise<void> {
+    const target = this.browser;
+    const handled = await videoControl(target, false);
+    if (handled || !this.pageUrl || target !== this.browser) return;
+    if (target.accessBackward()) target.backward();
+    else this.closePage();
+  }
+
   onBackPress(): boolean {
     if (this.pageUrl.length > 0) {
       if (this.menu) this.menu = false;
-      else if (this.browser.accessBackward()) this.browser.backward();
-      else this.closePage();
+      else this.browserBack();
       return true;
     }
     this.controller.runJavaScript("if(window.dispatchEvent(new Event('autobackup-back',{cancelable:true}))) window.dispatchEvent(new Event('autobackup-exit'))");
@@ -449,7 +479,7 @@ struct Index {
       Web({ src: $rawfile('index.html'), controller: this.controller })
         .width('100%').height('100%')
         .javaScriptAccess(true).domStorageAccess(true)
-        .onShowFileSelector((event) => event ? this.selectWebFiles(event) : false)
+        .onShowFileSelector((event) => event ? this.selectWebFiles(event, true) : false)
         .onInterceptRequest((event) => {
           if (!event) return null;
           return this.bridge.media.intercept(event.request);
@@ -496,7 +526,7 @@ struct Index {
               return !/^https?:\/\//i.test(url);
             })
           Button(this.downloadBadge || (this.loading ? '加载' : '•••'), { type: ButtonType.Circle })
-            .width(this.dotSize).height(this.dotSize).fontSize(13).backgroundColor(this.dotColor)
+            .width(this.dotSize).height(this.dotSize).fontSize(13).fontColor(dotForeground(this.dotColor)).backgroundColor(this.dotColor)
             .offset({ x: this.x, y: this.y }).accessibilityText('浏览器菜单')
             .onClick(() => { this.menu = !this.menu; })
             .gesture(PanGesture().onActionStart(() => {

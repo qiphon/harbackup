@@ -1,5 +1,5 @@
 import { webview } from '@kit.ArkWeb';
-import { Bookmark, menuRequest } from './BrowserTools';
+import { Bookmark, menuRequest, videoControl } from './BrowserTools';
 
 @Component
 export struct BrowserMenu {
@@ -77,6 +77,13 @@ export struct BrowserMenu {
     this.mode = 'edit';
   }
 
+  private async toggleVideo(): Promise<void> {
+    const changed = await videoControl(this.browser, true);
+    if (!this.active) return;
+    if (changed) this.dismiss();
+    else this.message = '当前页面没有可全屏播放的视频。';
+  }
+
   private remove(): void {
     AlertDialog.show({
       title: '删除书签？',
@@ -113,6 +120,7 @@ export struct BrowserMenu {
               .enabled(!this.busy && /^https?:\/\//i.test(this.current)).onClick(() => this.edit(this.current))
             Button('我的书签').layoutWeight(1).onClick(() => { this.mode = 'list'; })
           }
+          Button('切换视频全屏').width('100%').onClick(() => this.toggleVideo())
           Button('扫码打开网址').width('100%').onClick(() => this.scan())
           Button('书签、下载与设置').width('100%').onClick(() => this.close(true, ''))
           Row({ space: 6 }) {

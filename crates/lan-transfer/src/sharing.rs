@@ -1,3 +1,4 @@
+pub mod input;
 use crate::{HttpError, Receiver, authorized, invite_url, lan_ip};
 use axum::body::Bytes;
 use axum::{
@@ -146,6 +147,7 @@ fn random_token() -> String {
 }
 
 struct Peer {
+    library: library::Library,
     trust_id: Option<String>,
     upload: Option<outgoing::Pending>,
     // Dropping this specific session wakes viewers even on remote leave or replacement.
@@ -154,6 +156,7 @@ struct Peer {
     grant: String,
     key: [u8; 32],
     missed: u32,
+    input: input::Channel,
     history: std::collections::VecDeque<Message>,
     sent: u64,
     received: u64,
@@ -161,10 +164,12 @@ struct Peer {
 
 type OnPair = Box<dyn Fn(&Connection) + Send + Sync>;
 
+pub mod library;
 mod outgoing;
 pub mod trust;
 
 pub struct Sharing {
+    pub(crate) traffic: Arc<std::sync::atomic::AtomicU64>,
     trust_file: std::sync::OnceLock<std::path::PathBuf>,
     paused: Mutex<std::collections::HashSet<String>>,
     pub room: crate::room::Room,
@@ -198,6 +203,7 @@ impl Sharing {
 
     pub(crate) fn new(name: String, url: String) -> Self {
         Self {
+            traffic: Default::default(),
             trust_file: Default::default(),
             paused: Default::default(),
             room: Default::default(),
@@ -319,6 +325,7 @@ impl Sharing {
         peers.insert(
             link.clone(),
             Peer {
+                library: Default::default(),
                 trust_id,
                 upload: None,
                 lifetime: tokio::sync::watch::channel(()).0,
@@ -326,6 +333,7 @@ impl Sharing {
                 grant,
                 key,
                 missed: 0,
+                input: input::Channel::default(),
                 history: Default::default(),
                 sent: 0,
                 received: 0,
@@ -370,6 +378,7 @@ impl Sharing {
             peers.remove(link);
         } else {
             peer.missed += 1;
+            peer.input = input::Channel::default();
         }
     }
 
@@ -806,36 +815,67 @@ pub(crate) async fn leave(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// Permission belongs to the validated endpoint at delivery time, not to
+/// whatever permission the same peer may have when the native thread wakes.
+#[derive(Debug, PartialEq, Eq)]
+pub struct InputFrame {
+    pub challenge: String,
+    pub body: Bytes,
+    pub keyboard: bool,
+}
+
 struct Pointer {
+    requested_keyboard: Option<Instant>,
     channel: Channel,
     link: String,
     challenge: String,
-    tx: tokio::sync::mpsc::Sender<(String, Bytes)>,
+    tx: tokio::sync::mpsc::Sender<InputFrame>,
 }
 
 impl Sharing {
     pub async fn allow_pointer(
         &self,
         link: String,
-    ) -> tokio::sync::mpsc::Receiver<(String, Bytes)> {
+    ) -> tokio::sync::mpsc::Receiver<InputFrame> {
         self.allow_input(link, false).await
     }
 
-    pub async fn allow_input(&self, link: String, keyboard: bool) -> tokio::sync::mpsc::Receiver<(String, Bytes)> {
+    pub async fn allow_input(&self, link: String, keyboard: bool) -> tokio::sync::mpsc::Receiver<InputFrame> {
         Self::subscribe(&self.pointer, link, if keyboard { Channel::Keyboard } else { Channel::Mouse }).await
     }
 
-    pub async fn allow_typing(&self, link: String) -> tokio::sync::mpsc::Receiver<(String, Bytes)> {
+    pub async fn keyboard_request(&self) -> Option<String> {
+        let slot = self.pointer.lock().await;
+        let session = slot.as_ref()?;
+        let recent = session.requested_keyboard?.elapsed() < Duration::from_secs(60);
+        (recent && !session.tx.is_closed()).then(|| session.link.clone())
+    }
+
+    /// Called only after local approval. Keep the queue and challenge intact
+    /// so a pointer-only crossing can finish (including any held buttons).
+    pub async fn upgrade_pointer(&self, link: &str) -> bool {
+        let mut slot = self.pointer.lock().await;
+        let Some(session) = slot.as_mut() else { return false };
+        if session.link != link || session.channel != Channel::Mouse || session.tx.is_closed() {
+            return false;
+        }
+        session.channel = Channel::Keyboard;
+        session.requested_keyboard = None;
+        true
+    }
+
+    pub async fn allow_typing(&self, link: String) -> tokio::sync::mpsc::Receiver<InputFrame> {
         Self::subscribe(&self.pointer, link, Channel::Typing).await
     }
 
-    pub async fn allow_clips(&self, link: String) -> tokio::sync::mpsc::Receiver<(String, Bytes)> {
+    pub async fn allow_clips(&self, link: String) -> tokio::sync::mpsc::Receiver<InputFrame> {
         Self::subscribe(&self.clips, link, Channel::Clipboard).await
     }
 
-    async fn subscribe(slot: &Mutex<Option<Pointer>>, link: String, channel: Channel) -> tokio::sync::mpsc::Receiver<(String, Bytes)> {
+    async fn subscribe(slot: &Mutex<Option<Pointer>>, link: String, channel: Channel) -> tokio::sync::mpsc::Receiver<InputFrame> {
         let (tx, rx) = tokio::sync::mpsc::channel(8);
         *slot.lock().await = Some(Pointer {
+            requested_keyboard: None,
             channel,
             link,
             challenge: uuid::Uuid::new_v4().to_string(),
@@ -896,13 +936,19 @@ async fn deliver(receiver: Receiver, source: SocketAddr, token: String, body: By
         _ => &sharing.pointer,
     };
     let mut slot = subscription.lock().await;
-    let session = slot.as_ref().ok_or(denied)?;
-    // A keyboard-only grant is deliberately separate from mouse+keyboard.
-    if (channel != session.channel && !(channel == Channel::Mouse && session.channel == Channel::Keyboard))
-        || session.link != link
+    let session = slot.as_mut().ok_or(denied)?;
+    if session.link != link
         || session.tx.is_closed()
         || !matches!(invite_url(&link).and_then(|url| url.host_str().map(str::to_owned)), Some(ip) if ip == source.ip().to_string())
     {
+        return Err(denied);
+    }
+    // An empty probe can notify the receiver, never extend a grant. Typing
+    // alone and clipboard sync are independent of cross-screen control.
+    if channel == Channel::Keyboard && session.channel == Channel::Mouse && body.is_empty() {
+        session.requested_keyboard = Some(Instant::now());
+    }
+    if channel != session.channel && !(channel == Channel::Mouse && session.channel == Channel::Keyboard) {
         return Err(denied);
     }
     if body.is_empty() {
@@ -933,7 +979,11 @@ async fn deliver(receiver: Receiver, source: SocketAddr, token: String, body: By
     let session = slot.as_mut().filter(|s| {
         s.tx.same_channel(&tx) && !tx.is_closed() && s.challenge == challenge
     }).ok_or(denied)?;
-    permit.send((challenge, body));
+    permit.send(InputFrame {
+        challenge,
+        body,
+        keyboard: matches!(channel, Channel::Keyboard | Channel::Typing),
+    });
     session.challenge = uuid::Uuid::new_v4().to_string();
     Ok(session.challenge.clone())
 }
@@ -1138,13 +1188,37 @@ mod tests {
         let peer = Connection { name: "电脑".into(), link: link.clone() };
         sharing.remember(peer, grant.clone(), [1; 32], false, None).await.unwrap();
         let receiver = Receiver {
+            traffic: Default::default(),
             token,
             directory: PathBuf::new(),
             stop: watch::channel(false).1,
             slots: Arc::new(Semaphore::new(4)),
             sharing: Some(sharing),
+            web: None,
         };
         (receiver, source, grant, link)
+    }
+
+    #[tokio::test]
+    async fn keyboard_requests_are_scoped_to_an_active_mouse_grant() {
+        let (receiver, source, grant, link) = input_pair().await;
+        let sharing = receiver.sharing.as_ref().unwrap();
+        let probe = |ip, body| deliver(receiver.clone(), ip, grant.clone(), body, Channel::Keyboard);
+        let _typing = sharing.allow_typing(link.clone()).await;
+        assert_eq!(probe(source, Bytes::new()).await.unwrap_err().0, StatusCode::FORBIDDEN);
+        assert!(!sharing.upgrade_pointer(&link).await);
+        assert_eq!(sharing.keyboard_request().await, None);
+        let mouse = sharing.allow_pointer(link.clone()).await;
+        assert!(probe("192.168.1.4:8081".parse().unwrap(), Bytes::new()).await.is_err());
+        assert!(probe(source, Bytes::from_static(b"key")).await.is_err());
+        assert_eq!(sharing.keyboard_request().await, None);
+        assert!(probe(source, Bytes::new()).await.is_err());
+        assert_eq!(sharing.keyboard_request().await.as_ref(), Some(&link));
+        assert!(!sharing.upgrade_pointer("another peer").await);
+        assert!(probe(source, Bytes::new()).await.is_err());
+        drop(mouse);
+        assert_eq!(sharing.keyboard_request().await, None);
+        assert!(!sharing.upgrade_pointer(&link).await);
     }
 
     #[tokio::test]
@@ -1158,7 +1232,7 @@ mod tests {
             let mut challenge = send(Bytes::new()).await.unwrap();
             while inbox.capacity() > 0 {
                 let body = Bytes::from(vec![inbox.capacity() as u8]);
-                expected.push_back((challenge, body.clone()));
+                expected.push_back(InputFrame { challenge, body: body.clone(), keyboard: channel == Channel::Keyboard });
                 challenge = send(body).await.unwrap();
             }
             // Poll the next request while the queue is full, then make room.
@@ -1170,7 +1244,7 @@ mod tests {
             let next = reply.unwrap();
             assert_ne!(next, challenge);
             assert_eq!(send(Bytes::new()).await.unwrap(), next);
-            expected.push_back((challenge, body));
+            expected.push_back(InputFrame { challenge, body, keyboard: channel == Channel::Keyboard });
             for packet in expected {
                 assert_eq!(inbox.try_recv().unwrap(), packet);
             }
@@ -1216,11 +1290,13 @@ mod tests {
         let sharing = Arc::new(Sharing::new("发送端".into(), own.clone()));
         let (_stop, receiver_stop) = watch::channel(false);
         let receiver = Receiver {
+            traffic: Default::default(),
             token: token.clone(),
             directory: PathBuf::new(),
             stop: receiver_stop,
             slots: Arc::new(Semaphore::new(4)),
             sharing: Some(sharing.clone()),
+            web: None,
         };
         assert!(sharing.screen_key(&link).await.is_err());
         let source: SocketAddr = "192.168.1.3:8081".parse().unwrap();
@@ -1268,7 +1344,7 @@ mod tests {
         let challenge = send(source, Bytes::new()).await.unwrap();
         let next = send(source, Bytes::from_static(b"packet")).await.unwrap();
         assert_ne!(challenge, next);
-        assert_eq!(inbox.recv().await.unwrap().0, challenge);
+        assert_eq!(inbox.recv().await.unwrap().challenge, challenge);
         drop(inbox);
         assert!(send(source, Bytes::new()).await.is_err());
         let keys = || keyboard(State(receiver.clone()), ConnectInfo(source), Path(token.clone()), Bytes::new());
@@ -1292,7 +1368,9 @@ mod tests {
         let challenge = typing_only().await.unwrap();
         let next = typing(State(receiver.clone()), ConnectInfo(source), Path(token.clone()), Bytes::from_static(b"key")).await.unwrap();
         assert_ne!(challenge, next);
-        assert_eq!(typed.recv().await.unwrap().0, challenge);
+        let frame = typed.recv().await.unwrap();
+        assert!(frame.keyboard);
+        assert_eq!(frame.challenge, challenge);
         drop(typed);
         assert!(typing_only().await.is_err());
         sharing.publish_screen(link, vec![1, 2, 3]).await;
@@ -1318,11 +1396,13 @@ mod tests {
         let sharing = Arc::new(Sharing::new("接收设备".into(), link.clone()));
         let (stop, receiver_stop) = watch::channel(false);
         let receiver = Receiver {
+            traffic: Default::default(),
             token,
             directory: PathBuf::new(),
             stop: receiver_stop,
             slots: Arc::new(Semaphore::new(4)),
             sharing: Some(sharing.clone()),
+            web: None,
         };
         let server = tokio::spawn(async move {
             axum::serve(
@@ -1407,11 +1487,13 @@ mod tests {
         ));
         let (_stop, stop) = watch::channel(false);
         let receiver = Receiver {
+            traffic: Default::default(),
             token,
             directory: PathBuf::new(),
             stop,
             slots: Arc::new(Semaphore::new(4)),
             sharing: Some(sharing.clone()),
+            web: None,
         };
         let pin = sharing.pin().await;
         let nonce = random_token();

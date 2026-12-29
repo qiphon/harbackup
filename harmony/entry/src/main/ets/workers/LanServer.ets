@@ -100,7 +100,9 @@ class Client {
     this.left = Number(length ?? '0');
     const file = /^\/([a-f0-9]{32}\/files|room\/upload)\/([^/?#]+)$/.exec(match[2]);
     if (match[1] !== 'PUT' || !file) {
-      if (this.left > (match[2] === '/room/cast' ? 1500028 : 65536)) throw new Error('body');
+      const maxBody = match[2] === '/room/cast' ? 1500028 :
+        /^\/[a-f0-9]{32}\/messages$/.test(match[2]) ? 394240 : 65536;
+      if (this.left > maxBody) throw new Error('body');
       notify('incoming', this.id, this.ip, this.prefix.subarray(0, this.count));
       return;
     }
@@ -113,6 +115,9 @@ class Client {
     this.authorize();
     this.path = root + '/lan-' + this.id.slice(3);
     this.file = fs.openSync(this.path, fs.OpenMode.CREATE | fs.OpenMode.WRITE_ONLY | fs.OpenMode.TRUNC);
+    // Signal only validated, nonempty transfers. close() balances this event
+    // even on cancellation, revocation or a partial write.
+    if (this.left > 0) notify('receiving', this.id, this.ip);
   }
 
   private read(bytes: Uint8Array): void {

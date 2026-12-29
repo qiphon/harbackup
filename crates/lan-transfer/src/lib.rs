@@ -4,6 +4,8 @@ pub mod beacon;
 pub mod discovery;
 pub mod network;
 pub mod sharing;
+pub mod web;
+pub use sharing::input;
 pub mod room;
 
 use axum::{
@@ -50,16 +52,28 @@ struct Receiver {
     directory: PathBuf,
     stop: watch::Receiver<bool>,
     slots: Arc<Semaphore>,
+    traffic: Arc<std::sync::atomic::AtomicU64>,
     sharing: Option<Arc<sharing::Sharing>>,
+    web: Option<Arc<web::Room>>,
 }
 
 pub struct Session {
+    pub traffic: Arc<std::sync::atomic::AtomicU64>,
     pub url: String,
     pub sharing: Option<Arc<sharing::Sharing>>,
     stop: watch::Sender<bool>,
+    web: std::sync::Weak<web::Room>,
 }
 
 impl Session {
+    pub fn shutdown_signal(&self) -> watch::Receiver<bool> {
+        self.stop.subscribe()
+    }
+
+    pub fn web(&self) -> Option<Arc<web::Room>> {
+        self.web.upgrade().filter(|_| self.active())
+    }
+
     pub fn active(&self) -> bool {
         !*self.stop.borrow()
     }
@@ -94,7 +108,14 @@ impl Session {
         let sharing = name.map(|name| Arc::new(sharing::Sharing::new(name, url.clone())));
         let expires = sharing.is_none();
         let (stop, stopped) = watch::channel(false);
+        // Only the HTTP service owns the room, so expiry drops its temporary files
+        // even when the app keeps the inactive Session until the next invitation.
+        let room = expires.then(|| Arc::new(web::Room::new(directory.clone())));
+        let web = room.as_ref().map(Arc::downgrade).unwrap_or_default();
+        let traffic = sharing.as_ref().map(|s| s.traffic.clone()).unwrap_or_default();
         let receiver = Receiver {
+            traffic: traffic.clone(),
+            web: room,
             token: token.clone(),
             directory,
             stop: stopped.clone(),
@@ -114,7 +135,13 @@ impl Session {
                 })
                 .await;
         });
-        Ok(Self { url, sharing, stop })
+        Ok(Self {
+            traffic,
+            url,
+            sharing,
+            stop,
+            web,
+        })
     }
 }
 
@@ -125,7 +152,18 @@ impl Drop for Session {
 }
 
 fn receiver_routes(receiver: Receiver) -> Router {
-    Router::new()
+    let mut routes = Router::new();
+    if receiver.web.is_some() {
+        routes = routes
+            .route(
+                "/{token}/messages",
+                get(web::messages)
+                    .put(web::post_message)
+                    .layer(DefaultBodyLimit::max(web::JSON_LIMIT)),
+            )
+            .route("/{token}/downloads/{id}", get(web::download));
+    }
+    routes
         .route("/", get(room::page))
         .route("/room/cast", post(room::cast_page).put(room::frame).layer(DefaultBodyLimit::max(800_000)))
         .route("/room/events", get(room::list).post(room::message).layer(DefaultBodyLimit::max(4096)))
@@ -165,8 +203,13 @@ fn receiver_routes(receiver: Receiver) -> Router {
             "/{token}/pointer",
             post(sharing::pointer).layer(DefaultBodyLimit::max(512)),
         )
+        .route("/{token}/library", post(sharing::library::serve).layer(DefaultBodyLimit::max(512)))
         .route("/{token}/message", post(sharing::message).layer(DefaultBodyLimit::max(4128)))
         .route("/{token}/screen", get(sharing::screen))
+        .route(
+            "/{token}/input",
+            get(input::challenge).put(input::receive).layer(DefaultBodyLimit::max(input::MAX_PACKET)),
+        )
         .route("/{token}", get(upload_page))
         .route("/{token}/files/{name}", put(receive))
         .with_state(receiver)
@@ -226,11 +269,16 @@ async fn upload_page(
     RoutePath(token): RoutePath<String>,
 ) -> Result<Response, HttpError> {
     authorize_data(&receiver, &token).await?;
+    let page = if receiver.web.is_some() {
+        include_str!("web.html")
+    } else {
+        include_str!("send.html")
+    };
     Ok(([
         (header::CACHE_CONTROL, "no-store"),
         (header::REFERRER_POLICY, "no-referrer"),
         (header::CONTENT_SECURITY_POLICY, "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; img-src blob:; frame-ancestors 'none'"),
-    ], Html(include_str!("send.html"))).into_response())
+    ], Html(page)).into_response())
 }
 
 async fn receive(
@@ -280,6 +328,8 @@ async fn save_upload(receiver: &Receiver, name: String, request: Request) -> Res
     let result = store(receiver, &pending, &record, request.into_body()).await;
     if result.is_err() {
         let _ = fs::remove_dir_all(&pending).await;
+    } else if let Some(room) = &receiver.web {
+        room.received(record.clone()).await;
     }
     result.map(|()| record)
 }
@@ -326,6 +376,7 @@ async fn store(
                 return Err((StatusCode::BAD_REQUEST, "文件长度不匹配"));
             }
             file.write_all(chunk).await.map_err(write_failed)?;
+            receiver.traffic.fetch_add(chunk.len() as u64, std::sync::atomic::Ordering::Relaxed);
         }
     }
     if count != record.bytes {
@@ -388,6 +439,13 @@ async fn load_record(directory: &Path, id: &str) -> io::Result<Record> {
         return Err(io::ErrorKind::InvalidData.into());
     }
     Ok(record)
+}
+
+fn attachment(name: &str) -> String {
+    let encoded = url::form_urlencoded::byte_serialize(name.as_bytes())
+        .collect::<String>()
+        .replace('+', "%20");
+    format!("attachment; filename*=UTF-8''{encoded}")
 }
 
 /// Resolve only a complete, app-managed transfer, never a caller-supplied path.
@@ -520,11 +578,13 @@ mod tests {
         let directory = std::env::temp_dir().join(Uuid::new_v4().simple().to_string());
         let (stop, stopped) = watch::channel(false);
         let receiver = Receiver {
+            traffic: Default::default(),
             token: "test-token".into(),
             directory: directory.clone(),
             stop: stopped,
             slots: Arc::new(Semaphore::new(4)),
             sharing: None,
+            web: None,
         };
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let address = listener.local_addr().unwrap();

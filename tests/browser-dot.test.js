@@ -4,7 +4,7 @@ import source from "../src-tauri/src/browser_exit.js?raw";
 
 function openBrowser(position = [10000, 7200]) {
   window.eval(source.replaceAll("__DOT_SIZE__", "58").replace("__DOT_COLOR__", "#105442")
-    .replace("__DOT_SESSION__", "test").replace("__DOT_POSITION__", JSON.stringify(position)));
+    .replaceAll("__DOT_SESSION__", "test").replace("__DOT_POSITION__", JSON.stringify(position)));
   return document.querySelector('button[aria-label="浏览器操作"]');
 }
 
@@ -45,4 +45,49 @@ it("restores normalized positions across resize and ignores invalid coordinates"
   window.dispatchEvent(new CustomEvent("autobackup-loaded", {detail:[10000,0]}));
   window.dispatchEvent(new CustomEvent("autobackup-loaded", {detail:[-1,12000]}));
   expect([dot.style.left, dot.style.top]).toEqual(["716px","16px"]);
+});
+
+it("updates contrast and diameter without accepting unsafe settings", () => {
+  const dot = openBrowser();
+  const style = (color, size) => window.dispatchEvent(new CustomEvent("autobackup-dot", { detail: { color, size } }));
+  style("#ffffff", 88);
+  expect(dot.style.color).toBe("black");
+  expect(dot.style.width).toBe("88px");
+  style("#123456", 89);
+  style("red", 44);
+  expect(dot.style.height).toBe("88px");
+  expect(dot.style.color).toBe("black");
+  style("#105442", 44);
+  expect(dot.style.width).toBe("44px");
+  expect(dot.style.color).toBe("white");
+});
+
+it("only offers video fullscreen when the page has a video, without unmuting other sites", async () => {
+  window.eval((await import("../src-tauri/src/browser-video.js?raw")).default);
+  const original = HTMLElement.prototype.attachShadow;
+  let menu;
+  vi.spyOn(HTMLElement.prototype, "attachShadow").mockImplementation(function(opts) {
+    menu = original.call(this,opts);
+    return menu;
+  });
+  const dot = openBrowser();
+  const panel = document.querySelector("dialog");
+  panel.showModal = panel.close = vi.fn();
+  const item = () => Array.from(menu.querySelectorAll("button")).find(el=>!el.hidden && /全屏/.test(el.textContent));
+  dot.click();
+  expect(item()).toBeUndefined();
+  const video = document.createElement("video");
+  video.muted = true;
+  document.body.append(video);
+  video.dispatchEvent(new Event("playing"));
+  expect(video.muted).toBe(true);
+  dot.click();
+  expect(item().textContent).toBe("视频全屏");
+  item().click();
+  dot.click();
+  expect(item().textContent).toBe("退出全屏");
+  item().click();
+  video.remove();
+  dot.click();
+  expect(item()).toBeUndefined();
 });

@@ -1,0 +1,5 @@
+<resources>
+    <string name="autobackup_input_label">AutoBackup 局域网键鼠</string>
+    <string name="autobackup_input_description">仅在你为已配对设备临时授权后，接收该设备发送的鼠标和键盘操作。模拟点击和滑动，并在编辑时访问当前输入框以便替换选中文字。不会保存或上传输入框内容。点屏幕上的“停止键鼠控制”立即结束授权。</string>
+    <string name="autobackup_input_stop">停止键鼠控制</string>
+</resources>

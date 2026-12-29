@@ -4,7 +4,7 @@ import { createUpdates } from '../harmony/update.mjs'
 const name = 'AutoBackup-HarmonyOS-unsigned'
 const digest = 'sha256:' + 'f'.repeat(64)
 const head_sha = 'a'.repeat(40)
-const run = { id: 200, path: '.github/workflows/harmony.yml', run_number: 12, head_branch: 'main',
+const run = { id: 200, path: '.github/workflows/harmony.yml', run_number: 12, head_branch: 'release-1.9.0',
   head_sha, event: 'push', status: 'completed', conclusion: 'success' }
 const artifact = { id: 322, name, digest, expired: false, size_in_bytes: 4096,
   workflow_run: { id: 200, head_sha, repository_id: 1498044710, head_repository_id: 1498044710 } }
@@ -38,6 +38,17 @@ it('does not download automatically or allow arbitrary download URLs and stale s
     url: 'https://nightly.link/qiphon/harbackup/actions/artifacts/322.zip', name: name + '.zip',
     size: 4096, checksum: 'f'.repeat(64)
   })
+})
+
+it('checks Actions on the installed release branch and stable releases on the tagged version branch', async () => {
+  const { info,check } = setup({ latest: { ...release, target_commitish: 'release-1.10.0' } })
+  expect((await info()).actionsBranch).toBe('release-1.9.0')
+  expect((await check()).tag).toBe('v1.10.0')
+  expect(await setup({latest:{...release,target_commitish:'release-1.9.0'}}).check()).toBeNull()
+  for(const head_branch of ['main','release-1.10.0','release-1.9.0-test']) {
+    expect(await setup({actions:[{...run,head_branch}]}).check(true)).toBeNull()
+    expect(await setup({files:[{...artifact,workflow_run:{...artifact.workflow_run,head_branch}}]}).check(true)).toBeNull()
+  }
 })
 
 it('accepts a stable newer main release with a pinned URL and digest and handles picker cancellation', async () => {

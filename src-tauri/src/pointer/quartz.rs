@@ -1,6 +1,6 @@
-// The tap lives on the panel's main run loop and watches only gesture event
+// Each tap lives on the panel's main run loop and watches only gesture event
 // types. Neither the tap nor its callback observes keys or pointer motion.
-use super::gesture::{Gesture, Phase};
+use super::gesture::{DockSwipe, Gesture, Phase, Swipe};
 use objc2_app_kit::{NSEvent, NSEventPhase, NSEventType};
 use objc2_core_foundation::{
     CFMachPort, CFRetained, CFRunLoop, CFRunLoopSource, kCFRunLoopCommonModes,
@@ -9,7 +9,7 @@ use objc2_core_graphics::{
     CGEvent, CGEventField as Field, CGEventTapLocation as Location, CGEventTapOptions,
     CGEventTapPlacement, CGEventTapProxy, CGEventType,
 };
-use std::{ffi::c_void, ptr::NonNull};
+use std::{cell::RefCell, ffi::c_void, ptr::NonNull};
 
 // WindowServer gesture fields are undocumented. Restrict decoding and
 // synthesis to known values, and never forward raw event data across the LAN.
@@ -21,39 +21,113 @@ const PROGRESS: Field = Field(124);
 const VELOCITY: Field = Field(129);
 const PHASE: Field = Field(132);
 
+#[link(name = "ApplicationServices", kind = "framework")]
+unsafe extern "C" {
+    fn AXIsProcessTrusted() -> bool;
+}
+
+// Checking access must not prompt on app launch or a remembered connection.
+pub(super) fn access(request: bool) -> Result<&'static str, String> {
+    use objc2_core_graphics::{
+        CGPreflightListenEventAccess, CGRequestListenEventAccess, CGRequestPostEventAccess,
+    };
+    // SAFETY: AXIsProcessTrusted has no parameters and only queries TCC.
+    let (status, pane) = if !unsafe { AXIsProcessTrusted() } {
+        if request {
+            CGRequestPostEventAccess();
+        }
+        ("accessibility", "Privacy_Accessibility")
+    } else if !CGPreflightListenEventAccess() {
+        if request {
+            CGRequestListenEventAccess();
+        }
+        ("monitoring", "Privacy_ListenEvent")
+    } else {
+        return Ok("ready");
+    };
+    if request {
+        let url = format!("x-apple.systempreferences:com.apple.preference.security?{pane}");
+        std::process::Command::new("/usr/bin/open")
+            .arg(url)
+            .status()
+            .ok()
+            .filter(|s| s.success())
+            .ok_or("无法打开系统设置")?;
+    }
+    Ok(status)
+}
+
 pub(super) struct Tap {
+    hid: bool,
     port: CFRetained<CFMachPort>,
     source: CFRetained<CFRunLoopSource>,
 }
 
 impl Tap {
-    pub fn install() -> Option<Self> {
+    pub fn install() -> Vec<Self> {
+        // Some drivers deliver gestures directly to the session. Events
+        // consumed by the HID tap never reach the second tap.
+        [Location::HIDEventTap, Location::SessionEventTap]
+            .into_iter()
+            .filter_map(Self::at)
+            .collect()
+    }
+
+    fn at(location: Location) -> Option<Self> {
         let run_loop = CFRunLoop::main()?;
         let mask = [18, 19, 20, 29, 30, 31, 32]
             .into_iter()
             .fold(0, |m, event| m | (1u64 << event));
-        let port = [Location::HIDEventTap, Location::SessionEventTap]
-            .into_iter()
-            .find_map(|location| {
-                // SAFETY: The static callback uses no context pointer. Its only
-                // run loop source is installed on the main thread below.
-                unsafe {
-                    CGEvent::tap_create(
-                        location,
-                        CGEventTapPlacement::HeadInsertEventTap,
-                        CGEventTapOptions::Default,
-                        mask,
-                        Some(filter),
-                        std::ptr::null_mut(),
-                    )
-                }
-            })?;
+        let port = {
+            // SAFETY: The static callback uses no context pointer. Its only
+            // run loop source is installed on the main thread below.
+            unsafe {
+                CGEvent::tap_create(
+                    location,
+                    CGEventTapPlacement::HeadInsertEventTap,
+                    CGEventTapOptions::Default,
+                    mask,
+                    Some(filter),
+                    std::ptr::null_mut(),
+                )
+            }
+        }?;
         let source = CFMachPort::new_run_loop_source(None, Some(&port), 0)?;
         // SAFETY: CoreFoundation exports the immutable common-modes constant.
         run_loop.add_source(Some(&source), unsafe { kCFRunLoopCommonModes });
-        let tap = Self { port, source };
+        let tap = Self {
+            hid: location == Location::HIDEventTap,
+            port,
+            source,
+        };
         tap.enable();
         CGEvent::tap_is_enabled(&tap.port).then_some(tap)
+    }
+
+    // Recover a disabled tap even if its timeout notification was missed.
+    // Replace an invalid port once. Never keep requesting a refused tap.
+    pub fn refresh(taps: &mut Vec<Self>) -> bool {
+        taps.retain_mut(|tap| {
+            if !tap.port.is_valid() {
+                let location = if tap.hid {
+                    Location::HIDEventTap
+                } else {
+                    Location::SessionEventTap
+                };
+                let Some(replacement) = Self::at(location) else {
+                    return false;
+                };
+                *tap = replacement;
+            } else if !CGEvent::tap_is_enabled(&tap.port) {
+                tap.enable();
+            }
+            true
+        });
+        taps.iter().any(Self::intercepts_system)
+    }
+
+    pub fn intercepts_system(&self) -> bool {
+        self.hid && self.port.is_valid() && CGEvent::tap_is_enabled(&self.port)
     }
 
     pub fn enable(&self) {
@@ -69,6 +143,68 @@ impl Drop for Tap {
     }
 }
 
+// The edge window is a separate WebKit surface. Only handle Dock controls
+// here, leaving scrolling and other webview events to the window.
+struct Edge {
+    owner: usize,
+    taps: Vec<Tap>,
+    dock: Option<u8>,
+    swipe: DockSwipe,
+    send: Box<dyn Fn(Swipe)>,
+}
+
+thread_local! {
+    static EDGE: RefCell<Option<Edge>> = const { RefCell::new(None) };
+}
+
+pub(super) fn start_edge(owner: usize, send: impl Fn(Swipe) + 'static) {
+    let taps = Tap::install();
+    EDGE.set(Some(Edge {
+        owner,
+        taps,
+        dock: None,
+        swipe: DockSwipe::default(),
+        send: Box::new(send),
+    }));
+}
+
+pub(crate) fn stop_edge(owner: usize) {
+    EDGE.with_borrow_mut(|slot| {
+        slot.take_if(|edge| edge.owner == owner);
+    });
+}
+
+fn capture_edge(event: &CGEvent) -> bool {
+    if CGEvent::integer_value_field(Some(event), HID_KIND) != 23 {
+        return false;
+    }
+    EDGE.with(|slot| {
+        let Ok(mut slot) = slot.try_borrow_mut() else {
+            return false;
+        };
+        let Some(edge) = slot.as_mut() else {
+            return false;
+        };
+        let Some(mtm) = objc2::MainThreadMarker::new() else {
+            return false;
+        };
+        // Compare identities only. Never dereference a saved window pointer.
+        let app = objc2_app_kit::NSApplication::sharedApplication(mtm);
+        if !app
+            .keyWindow()
+            .is_some_and(|key| objc2::rc::Retained::as_ptr(&key) as usize == edge.owner)
+        {
+            return false;
+        }
+        if let Some(frame) = decode(event, &mut edge.dock)
+            && let Some(action) = edge.swipe.update(frame)
+        {
+            (edge.send)(action);
+        }
+        true
+    })
+}
+
 unsafe extern "C-unwind" fn filter(
     _: CGEventTapProxy,
     kind: CGEventType,
@@ -80,13 +216,22 @@ unsafe extern "C-unwind" fn filter(
         CGEventType::TapDisabledByTimeout | CGEventType::TapDisabledByUserInput
     ) {
         super::mac::restore_tap();
+        EDGE.with(|slot| {
+            if let Ok(slot) = slot.try_borrow()
+                && let Some(edge) = slot.as_ref()
+            {
+                for tap in &edge.taps {
+                    tap.enable();
+                }
+            }
+        });
         return event.as_ptr();
     }
     // SAFETY: Quartz lends the event only for this callback. Pass it back
     // unchanged, or consume it without retaining or releasing it.
     let borrowed = unsafe { event.as_ref() };
     if CGEvent::integer_value_field(Some(borrowed), Field::EventSourceUserData) != MARK
-        && super::mac::capture_gesture(borrowed)
+        && (super::mac::capture_gesture(borrowed) || capture_edge(borrowed))
     {
         std::ptr::null_mut()
     } else {
@@ -113,6 +258,13 @@ pub(super) fn local(event: &NSEvent) -> Option<Gesture> {
             })
         }
         NSEventType::SmartMagnify => Some(Gesture::SmartZoom),
+        NSEventType::Swipe if event.deltaY().abs() > event.deltaX().abs() => Some(Gesture::Swipe {
+            action: if event.deltaY() > 0. {
+                Swipe::Overview
+            } else {
+                Swipe::AppWindows
+            },
+        }),
         NSEventType::Swipe if event.deltaX() > 0. => Some(Gesture::Back),
         NSEventType::Swipe if event.deltaX() < 0. => Some(Gesture::Forward),
         _ => None,
@@ -124,29 +276,42 @@ pub(super) fn decode(event: &CGEvent, dock: &mut Option<u8>) -> Option<Gesture> 
     if int(HID_KIND) != 23 {
         return local(&*NSEvent::eventWithCGEvent(event)?);
     }
-    let phase = match int(PHASE) {
-        1 => Phase::Begin,
+    let primary = int(PHASE) & 15;
+    let flags = if primary != 0 {
+        primary
+    } else {
+        int(Field(134)) & 15
+    };
+    let phase = match flags {
+        flags if flags & 8 != 0 => Phase::Cancel,
+        flags if flags & 4 != 0 => Phase::End,
+        flags if flags & 1 != 0 => Phase::Begin,
         2 => Phase::Change,
-        4 => Phase::End,
-        8 => Phase::Cancel,
         _ => return None,
     };
     // Some end packets carry no direction. Only reuse a value from this swipe.
     if phase == Phase::Begin || dock.is_none() {
-        *dock = u8::try_from(int(MOTION))
-            .ok()
-            .filter(|v| (1..=4).contains(v));
+        *dock = [MOTION, Field(165)].into_iter().find_map(|field| {
+            u8::try_from(int(field))
+                .ok()
+                .filter(|v| (1..=4).contains(v))
+        });
     }
     let motion = (*dock)?;
     if matches!(phase, Phase::End | Phase::Cancel) {
         *dock = None;
     }
-    Some(Gesture::Dock {
+    let mut progress = CGEvent::double_value_field(Some(event), PROGRESS);
+    if progress == 0. {
+        progress = f64::from(f32::from_bits(int(Field(135)) as u32));
+    }
+    Some(super::gesture::dock_frame(
         phase,
         motion,
-        progress: CGEvent::double_value_field(Some(event), PROGRESS),
-        velocity: CGEvent::double_value_field(Some(event), VELOCITY),
-    })
+        progress,
+        CGEvent::double_value_field(Some(event), VELOCITY),
+        modern_dock(),
+    ))
 }
 
 fn tagged(kind: u32) -> Option<CFRetained<CGEvent>> {
@@ -165,10 +330,26 @@ fn bits(phase: Phase) -> i64 {
     }
 }
 
-pub(super) fn post(gesture: Gesture) {
+// macOS 27 switched Dock to HID-backed swipes. The old CGEvent pair
+// silently does nothing there. Keep native pinch and older Dock animations.
+fn modern_dock() -> bool {
+    static MODERN: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        objc2_foundation::NSProcessInfo::processInfo()
+            .operatingSystemVersion()
+            .majorVersion
+            >= 27
+    });
+    *MODERN
+}
+
+pub(super) fn post(gesture: Gesture) -> bool {
+    if matches!(gesture, Gesture::Dock { .. }) && modern_dock() {
+        return false;
+    }
     emit(gesture, |event| {
         CGEvent::post(Location::SessionEventTap, Some(event))
     });
+    true
 }
 
 fn emit(gesture: Gesture, mut send: impl FnMut(&CGEvent)) {
@@ -199,6 +380,14 @@ fn emit(gesture: Gesture, mut send: impl FnMut(&CGEvent)) {
                 CGEvent::set_integer_value_field(Some(&control), field, value);
             }
             CGEvent::set_double_value_field(Some(&control), PROGRESS, progress);
+            // Companion fields encode the integer motion as float bits.
+            for field in [Field(119), Field(139)] {
+                CGEvent::set_double_value_field(
+                    Some(&control),
+                    field,
+                    f64::from(f32::from_bits(u32::from(motion))),
+                );
+            }
             for field in [MOTION, Field(165)] {
                 CGEvent::set_double_value_field(Some(&control), field, f64::from(motion));
             }
@@ -257,7 +446,9 @@ mod tests {
                 assert_eq!(field(Field::EventSourceUserData), MARK);
                 types.push(field(Field(55)));
                 if field(HID_KIND) == 23 {
-                    assert_eq!(decode(event, &mut dock), Some(gesture));
+                    let expected =
+                        super::super::gesture::dock_frame(phase, 2, -0.5, 0., modern_dock());
+                    assert_eq!(decode(event, &mut dock), Some(expected));
                 }
             });
             assert_eq!(types, [30, 29]);

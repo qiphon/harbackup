@@ -30,27 +30,30 @@ const pending = new Map<string, { result: Promise<ArrayBuffer | undefined>; want
 const waiting: (() => void)[] = [];
 let readers = 0;
 
-async function readPhoto(id: string, wanted: (() => boolean)[]) {
+async function readPhoto(key: string, id: string, wanted: (() => boolean)[], link?: string) {
   if (readers < 2) readers++;
   else await new Promise<void>(resume => waiting.push(resume));
   try {
-    if (wanted.some(visible => visible())) return await invoke<ArrayBuffer>("lan_image_preview", { id });
+    if (!wanted.some(visible => visible())) return;
+    return link ? await invoke<ArrayBuffer>("lan_library_preview", { link, id })
+      : await invoke<ArrayBuffer>("lan_image_preview", { id });
   } finally {
-    pending.delete(id);
+    pending.delete(key);
     const next = waiting.shift();
     if (next) next();
     else readers--;
   }
 }
 
-export function receivedPhoto(id: string, visible: () => boolean) {
-  const current = pending.get(id);
+export function receivedPhoto(id: string, visible: () => boolean, link?: string) {
+  const key = JSON.stringify([link, id]);
+  const current = pending.get(key);
   if (current) {
     current.wanted.push(visible);
     return current.result;
   }
   const wanted = [visible];
-  const result = Promise.resolve().then(() => readPhoto(id, wanted));
-  pending.set(id, { result, wanted });
+  const result = Promise.resolve().then(() => readPhoto(key, id, wanted, link));
+  pending.set(key, { result, wanted });
   return result;
 }

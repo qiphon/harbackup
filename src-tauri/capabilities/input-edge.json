@@ -1,0 +1,7 @@
+{
+  "identifier": "input-edge",
+  "description": "Exchange control events with the main window during desktop handoff",
+  "windows": ["input-edge"],
+  "platforms": ["macOS", "windows", "linux"],
+  "permissions": ["core:event:allow-listen", "core:event:allow-unlisten", "core:event:allow-emit-to"]
+}

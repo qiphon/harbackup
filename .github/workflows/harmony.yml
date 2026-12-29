@@ -1,7 +1,7 @@
 name: HarBackup HarmonyOS
 on:
   push:
-    branches: [main]
+    branches: ['release-*']
   pull_request:
   workflow_dispatch:
 
@@ -23,6 +23,9 @@ jobs:
         with:
           node-version: 24
           cache: npm
+      - name: Verify release branch and application versions
+        if: github.event_name == 'push'
+        run: node scripts/release-branch.mjs --check "$GITHUB_REF_NAME"
       - run: npm ci
       - run: npm test
       - run: HARMONY_BUILD=1 npm run build -- --base ./ && node harmony/bundle.mjs

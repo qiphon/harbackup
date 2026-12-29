@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { androidPicker, androidSender, pickDocuments, previews, photo, type Choice, type DocumentFile } from "./androidLan";
 import LanPhoto from "./LanPhoto.vue";
 import InlineDetails from "./InlineDetails.vue";
 import { computed, onBeforeUnmount, ref } from "vue";
@@ -11,7 +12,7 @@ const props = defineProps<{ link: string; name: string }>();
 const emit = defineEmits<{ sent:[id:string, file:File] }>();
 const picker = ref<HTMLInputElement>();
 const photos = ref<HTMLInputElement>();
-const queue = ref<File[]>([]);
+const queue = ref<Choice[]>([]);
 const completed = ref<string[]>([]);
 const busy = ref(false);
 const cancelling = ref(false);
@@ -22,6 +23,17 @@ const bytes = ref(0);
 const total = computed(() => queue.value.reduce((sum, f) => sum + f.size, 0));
 const chunkSize = 256 * 1024;
 
+async function choose(images = false) {
+  if (!androidPicker) { (images ? photos : picker).value?.click(); return; }
+  if (busy.value) return;
+  error.value = notice.value = "";
+  try {
+    const files = await pickDocuments(images);
+    queue.value.push(...files);
+    void previews(queue.value);
+  } catch (e) { error.value = String(e); }
+}
+
 function add(files?: FileList | null) {
   if (busy.value || !files?.length) return;
   error.value = notice.value = "";
@@ -30,6 +42,7 @@ function add(files?: FileList | null) {
     else queue.value.push(file);
   }
 }
+const nativeSender = androidSender();
 function select(event: Event) {
   const field = event.target as HTMLInputElement;
   add(field.files);
@@ -40,6 +53,7 @@ function remove(i: number) {
   error.value = notice.value = "";
 }
 function cancel() {
+  nativeSender.cancel();
   if (busy.value) cancelling.value = true;
 }
 onBeforeUnmount(cancel);
@@ -54,6 +68,23 @@ async function send() {
     while (queue.value.length && !cancelling.value) {
       const file = queue.value[0];
       bytes.value = 0;
+      if ("id" in file) {
+        const items: DocumentFile[] = [];
+        for (const entry of queue.value) {
+          if (!("id" in entry)) break;
+          items.push(entry);
+        }
+        await nativeSender.send("peer", link, items, ({ bytes: n, index, sent }) => {
+          bytes.value = n;
+          if (!sent) return;
+          const item = items[index];
+          if (item.preview) emit("sent", sent, item.preview);
+          completed.value = [item.name, ...completed.value].slice(0, 10);
+          queue.value = queue.value.filter(row => row !== item);
+          bytes.value = 0;
+        });
+        continue;
+      }
       const id = await invoke<string>("peer_file_start", { link, name: file.name, size: file.size });
       let delivered = false;
       try {
@@ -86,7 +117,7 @@ async function send() {
     bytes.value = 0;
   }
 }
-defineExpose({ add, choose: () => picker.value?.click(), busy });
+defineExpose({ add, choose, busy });
 </script>
 
 <template>
@@ -95,17 +126,17 @@ defineExpose({ add, choose: () => picker.value?.click(), busy });
     <input ref="photos" hidden type="file" accept="image/*" multiple @change="select" />
     <header>
       <div class="target"><h3>发送文件</h3><small>发送给 {{ name }}</small></div>
-      <button type="button" :disabled="busy" @click="photos?.click()"><ImagePlus :size="16"/>图片</button>
-      <button type="button" :disabled="busy" @click="picker?.click()"><FileUp :size="16"/>选择文件</button>
+      <button type="button" :disabled="busy" @click="choose(true)"><ImagePlus :size="16"/>图片</button>
+      <button type="button" :disabled="busy" @click="choose()"><FileUp :size="16"/>选择文件</button>
     </header>
-    <button v-if="!queue.length" type="button" class="drop" @click="picker?.click()">
+    <button v-if="!queue.length" type="button" class="drop" @click="choose()">
       <FileUp :size="23" />拖放或选择文件
       <small>支持多选，也可以在消息框粘贴附件</small>
     </button>
     <template v-else>
       <ul aria-label="待发送文件">
         <li v-for="(file, i) in queue" :key="i">
-          <LanPhoto :name="file.name" :bytes="file.size" :source="file" compact><File :size="17"/></LanPhoto>
+          <LanPhoto :name="file.name" :bytes="file.size" :source="photo(file)" compact><File :size="17"/></LanPhoto>
           <span class="file-name" :title="file.name">{{ file.name }}</span>
           <small>{{ lanFileSize(file.size) }}</small>
           <button v-if="!busy" type="button" :aria-label="'移除 ' + file.name" @click="remove(i)"><X :size="16"/></button>

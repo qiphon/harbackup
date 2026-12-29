@@ -47,7 +47,11 @@ export class Updates {
     let path = '';
     switch (mode) {
       case 'release': path = 'releases/latest'; break;
-      case 'runs': path = 'actions/workflows/harmony.yml/runs?branch=main&status=success&per_page=20'; break;
+      case 'runs':
+        const version = this.version().version;
+        if (!/^\d+\.\d+\.\d+$/.test(version)) throw new Error('version');
+        path = 'actions/workflows/harmony.yml/runs?branch=release-' + version + '&status=success&per_page=20';
+        break;
       case 'artifacts': path = 'actions/artifacts?name=AutoBackup-HarmonyOS-unsigned&per_page=50'; break;
       default: throw new Error('mode');
     }

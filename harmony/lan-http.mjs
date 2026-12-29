@@ -54,6 +54,7 @@ export function createTransport(call,route,receiveFile,beacon) {
     if(!sockets.delete(s.id)) return
     clearTimeout(s.timer)
     clearTimeout(s.deadline)
+    void local?.activity?.end(s.id)
     s.signal?.removeEventListener('abort',s.abort)
     s.reject?.(reason)
     if(s.file) void s.file.abort().catch(()=>{})
@@ -63,9 +64,10 @@ export function createTransport(call,route,receiveFile,beacon) {
     clearTimeout(s.timer)
     if(sockets.has(s.id)) s.timer=setTimeout(()=>close(s),s.timeout)
   }
-  async function reply(s,{status=200,body='',type='text/plain; charset=utf-8',attachment,file}) {
+  async function reply(s,{status=200,body='',type='text/plain; charset=utf-8',attachment,file,transfer}) {
     if(s.replied || !sockets.has(s.id)) return
     s.replied=true
+    if(file?.bytes||transfer) local?.activity?.begin(s.id)
     const bytes=typeof body==='string'?encode(body):body
     const lines=['HTTP/1.1 '+status+' Response','Connection: close','Cache-Control: no-store',
       'Referrer-Policy: same-origin','X-Content-Type-Options: nosniff',
@@ -108,11 +110,13 @@ export function createTransport(call,route,receiveFile,beacon) {
               s.offset=head.size
             }
             s.file=await receiveFile(head)
+            if(!receipt&&head.size&&sockets.has(s.id)) local?.activity?.begin(s.id)
           }
         }
         if(receipt&&!s.file) throw 400
         if(!s.file) {
-          const limit=s.resolve || head.path==='/room/cast'?1500028:65536
+          const limit=s.resolve || head.path==='/room/cast'?1500028:
+            /^\/[a-f0-9]{32}\/messages$/.test(head.path)?394240:65536
           if(head.size>limit) throw 413
           s.body=new Uint8Array(head.size)
         }
@@ -147,8 +151,13 @@ export function createTransport(call,route,receiveFile,beacon) {
       try{ beacon(endpoint(ip,45873).ip,unbase64(data)) }catch{}
       return
     }
+    if(kind==='receiving'){
+      if(local.direct&&/^rx-[a-f0-9]{32}$/.test(id)) local.activity?.begin(id)
+      return
+    }
     let s=sockets.get(id)
     if(!s) {
+      if(kind==='closed') void local.activity?.end(id)
       if(kind!=='incoming' && !(kind==='receipt'&&local.direct)) return
       try{ endpoint(ip,1) }catch{ void call('close',{id}).catch(()=>{});return }
       s=add(id,ip)
@@ -197,6 +206,7 @@ export function createTransport(call,route,receiveFile,beacon) {
     try{
       await Promise.race([call('connect',{id,ip,port}),result])
       ensureLive(id)
+      if(method==='PUT'&&size&&path.includes('/files/')) local.activity?.begin(id)
       const headers=[method+' '+path+' HTTP/1.1','Host: '+ip+':'+port,'Connection: close',
         'Content-Type: '+(json?'application/json':'application/octet-stream'),'Content-Length: '+size]
       await write(encode(headers.join('\r\n')+'\r\n\r\n'))

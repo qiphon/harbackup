@@ -21,9 +21,11 @@ export function parseBookmarks(list: unknown): Bookmark[] {
 
 export function browserAddress(value: string, limit = 8192) {
   const input = value.trim();
-  if (!input || /[\s\\]/.test(input) || (/^[a-z][a-z0-9+.-]*:/i.test(input) &&
-      !/^https?:\/\//i.test(input) && !/^[\w.-]+:\d+(?:[/?#]|$)/.test(input))) throw Error();
-  const url = validateUrl(/^https?:\/\//i.test(input) ? input : "https://" + input);
+  const http = /^https?:\/\//i.test(input);
+  const hostPort = /^[\w.-]+:\d+(?:[/?#]|$)/.test(input);
+  if (!input || /[\s\\\x00-\x1f\x7f]/.test(input) || /^(?:https?:\/\/)?\//i.test(input) ||
+      (!http && !hostPort && /^[a-z][a-z0-9+.-]*:/i.test(input))) throw Error();
+  const url = validateUrl(http ? input : "https://" + input);
   const host = url.hostname.replace(/\.+$/, "");
   if (!host || ["tauri.localhost", "ipc.localhost", "asset.localhost"].includes(host) ||
       (["localhost", "127.0.0.1", "[::1]"].includes(host) && url.port === "1420") ||

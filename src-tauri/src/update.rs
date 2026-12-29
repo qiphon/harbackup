@@ -272,24 +272,31 @@ fn fallback(http: &Client, package: &str, installed: u64) -> Result<Option<Updat
 
 #[tauri::command]
 pub fn update_info(app: AppHandle) -> serde_json::Value {
+    let package = package();
+    let actions = package.and_then(actions::artifact_name).is_some();
     serde_json::json!({
         "version": app.package_info().version.to_string(),
         "number": option_env!("GITHUB_RUN_NUMBER"),
-        "actionsChannel": package().and_then(actions::artifact_name).is_some(),
+        "actionsChannel": actions,
+        "actionsBranch": actions.then(actions_branch),
         "canReset": cfg!(target_os = "android"),
-        "supported": package().is_some()
+        "supported": package.is_some()
     })
+}
+
+fn actions_branch() -> &'static str {
+    match (
+        option_env!("GITHUB_REF_TYPE"),
+        option_env!("GITHUB_REF_NAME"),
+    ) {
+        (Some("branch"), Some(name)) if !name.is_empty() => name,
+        _ => "work",
+    }
 }
 
 fn check_actions(http: &Client, package: &str, installed: u64) -> Result<Option<Update>, String> {
     const ROOT: &str = "https://api.github.com/repos/qiphon/autobackup/actions";
-    let branch = match (
-        option_env!("GITHUB_REF_TYPE"),
-        option_env!("GITHUB_REF_NAME"),
-    ) {
-        (Some("branch"), Some(name)) => name,
-        _ => "feat/multi-cloud-storage",
-    };
+    let branch = actions_branch();
     let name = actions::artifact_name(package).ok_or("当前平台不支持 Actions 升级")?;
     let mut url = url::Url::parse(&format!("{ROOT}/workflows/ci.yml/runs"))
         .map_err(|_| "无法生成 Actions 地址")?;

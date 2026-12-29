@@ -181,3 +181,30 @@ it('bounds simultaneous fetches and cancels pending replies on close', async () 
   expect(session.cancel).toHaveBeenCalledOnce()
   expect(session.close).toHaveBeenCalledOnce()
 })
+
+it.each(['normal','extended','fast-start','oversize'])('prefetches a trailing MP4 index only on a safe %s box layout',async layout=>{
+  const {get,session,media}=setup()
+  const index=9*BLOCK+777
+  const head=new Uint8Array(BLOCK)
+  const view=new DataView(head.buffer)
+  view.setUint32(0,16)
+  head.set(Buffer.from(layout==='fast-start'?'moov':'ftyp'),4)
+  head.set(Buffer.from('mdat'),20)
+  view.setUint32(16,layout==='extended'?1:layout==='oversize'?length:index-16)
+  if(layout==='extended') view.setUint32(28,index-16)
+  session.fetch.mockImplementationOnce(async request=>{
+    request.destination(head.buffer)
+    return {statusCode:206,headers:{'content-range':'bytes 0-'+(BLOCK-1)+'/'+length}}
+  })
+  await get('bytes=0-127').done
+  const requested=()=>session.fetch.mock.calls.filter(([r])=>r.headers.range.startsWith('bytes='+9*BLOCK+'-'))
+  const hinted=['normal','extended'].includes(layout)
+  expect(requested()).toHaveLength(hinted?1:0)
+  if(hinted) {
+    const seek=get('bytes='+index+'-'+(index+7))
+    await seek.done
+    expect(seek.status).toBe(206)
+    expect(requested()).toHaveLength(1)
+  }
+  media.clear()
+})

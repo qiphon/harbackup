@@ -25,12 +25,133 @@ pub(super) enum Gesture {
         progress: f64,
         velocity: f64,
     },
+    Swipe {
+        action: Swipe,
+    },
     SmartZoom,
     Back,
     Forward,
     Cancel,
     #[serde(other)]
     Unknown,
+}
+
+// Discrete swipes carry only a known desktop action. The receiver decides
+// how it is performed and still requires its own keyboard grant.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) enum Swipe {
+    PreviousApp,
+    NextApp,
+    SpaceLeft,
+    SpaceRight,
+    Overview,
+    AppWindows,
+    Desktop,
+    Launcher,
+    #[serde(other)]
+    Unknown,
+}
+
+impl Swipe {
+    pub(super) fn perform(self, device: &mut impl Keyboard, mac: bool) {
+        use Key::*;
+        match self {
+            Self::PreviousApp | Self::NextApp => {
+                let switch = if mac { Meta } else { Alt };
+                let modifiers = [switch, Shift];
+                chord(
+                    device,
+                    &modifiers[..if self == Self::PreviousApp { 2 } else { 1 }],
+                    Tab,
+                );
+            }
+            Self::SpaceLeft | Self::SpaceRight => {
+                let modifiers = [Control, Meta];
+                let arrow = if self == Self::SpaceLeft {
+                    LeftArrow
+                } else {
+                    RightArrow
+                };
+                chord(device, &modifiers[..if mac { 1 } else { 2 }], arrow);
+            }
+            Self::Overview if mac => chord(device, &[Control], UpArrow),
+            Self::AppWindows if mac => chord(device, &[Control], DownArrow),
+            Self::Desktop if mac => chord(device, &[], F11),
+            #[cfg(target_os = "macos")]
+            Self::Launcher => chord(device, &[], Launchpad),
+            Self::Overview => chord(device, &[Meta], Tab),
+            Self::AppWindows | Self::Desktop => chord(device, &[Meta], Unicode('d')),
+            #[cfg(not(target_os = "macos"))]
+            Self::Launcher => chord(device, &[], Meta),
+            Self::Unknown => {}
+        }
+    }
+
+    pub(super) fn dock(motion: u8, progress: f64) -> Option<Self> {
+        if progress.abs() <= 0.1 {
+            return None;
+        }
+        Some(match (motion, progress < 0.) {
+            (1, true) => Self::SpaceLeft,
+            (1, false) => Self::SpaceRight,
+            (2, true) => Self::Overview,
+            (2, false) => Self::AppWindows,
+            (3, true) => Self::Launcher,
+            (3, false) => Self::Desktop,
+            _ => return None,
+        })
+    }
+}
+
+// The webview edge channel forwards one action per completed swipe, while
+// native pointer sessions stream all phases for interactive Mac playback.
+#[cfg(any(target_os = "macos", test))]
+#[derive(Default)]
+pub(super) struct DockSwipe(Option<(u8, f64)>);
+
+#[cfg(any(target_os = "macos", test))]
+impl DockSwipe {
+    pub(super) fn update(&mut self, frame: Gesture) -> Option<Swipe> {
+        let previous = self.0.take();
+        let Gesture::Dock {
+            phase,
+            motion,
+            progress,
+            ..
+        } = frame.bounded()?
+        else {
+            return None;
+        };
+        match phase {
+            Phase::Begin | Phase::Change => self.0 = Some((motion, progress)),
+            Phase::End => {
+                let (_, last) = previous.filter(|(m, _)| *m == motion)?;
+                return Swipe::dock(motion, if progress == 0. { last } else { progress });
+            }
+            Phase::Cancel => {}
+        }
+        None
+    }
+}
+
+// Keep the existing wire convention (up is negative), regardless of the
+// sender's macOS version. Do not invert horizontal desktops or pinch.
+#[cfg(any(target_os = "macos", test))]
+pub(super) fn dock_frame(
+    phase: Phase,
+    motion: u8,
+    progress: f64,
+    velocity: f64,
+    up_positive: bool,
+) -> Gesture {
+    let direction = if motion == 2 && up_positive { -1. } else { 1. };
+    Gesture::Dock {
+        phase,
+        motion,
+        progress: progress * direction,
+        velocity: velocity * direction,
+    }
 }
 
 impl Gesture {
@@ -51,7 +172,12 @@ impl Gesture {
                 progress: progress.clamp(-1., 1.),
                 velocity: velocity.clamp(-100., 100.),
             },
-            Self::Zoom { .. } | Self::Dock { .. } | Self::Unknown => return None,
+            Self::Zoom { .. }
+            | Self::Dock { .. }
+            | Self::Swipe {
+                action: Swipe::Unknown,
+            }
+            | Self::Unknown => return None,
             other => other,
         })
     }
@@ -150,7 +276,7 @@ impl Playback {
         gesture: Gesture,
         keyboard: bool,
     ) {
-        let Some(gesture) = gesture.bounded() else {
+        let Some(mut gesture) = gesture.bounded() else {
             return;
         };
         if gesture == Gesture::Cancel {
@@ -159,7 +285,11 @@ impl Playback {
         }
         if let Some(phase) = gesture.phase() {
             let begin = gesture.boundary(Phase::Begin);
-            if phase == Phase::Begin || self.active.is_none_or(|(g, _)| g != begin) {
+            if phase == Phase::Begin
+                || self
+                    .active
+                    .is_none_or(|(g, _)| g.boundary(Phase::Begin) != begin)
+            {
                 if matches!(phase, Phase::End | Phase::Cancel) {
                     return;
                 }
@@ -169,11 +299,22 @@ impl Playback {
                     super::quartz::post(begin);
                 }
             }
-            self.active =
-                matches!(phase, Phase::Begin | Phase::Change).then(|| (begin, Instant::now()));
-            #[cfg(target_os = "macos")]
+            // A terminal control record may omit the offset. Use only the
+            // preceding sample of this swipe (including a reversal to zero).
+            if let Gesture::Dock {
+                phase: Phase::End,
+                progress,
+                ..
+            } = &mut gesture
+                && *progress == 0.
+                && let Some((Gesture::Dock { progress: last, .. }, _)) = self.active
             {
-                super::quartz::post(gesture);
+                *progress = last;
+            }
+            self.active =
+                matches!(phase, Phase::Begin | Phase::Change).then(|| (gesture, Instant::now()));
+            #[cfg(target_os = "macos")]
+            if super::quartz::post(gesture) {
                 return;
             }
         }
@@ -221,28 +362,18 @@ impl Playback {
                     let _ = device.key(Key::Control, Direction::Release);
                 }
             }
-            #[cfg(not(target_os = "macos"))]
             Gesture::Dock {
                 phase: Phase::End,
                 motion,
                 progress,
                 ..
-            } if keyboard && progress.abs() > 0.1 => {
-                let negative = progress < 0.;
-                match (motion, negative) {
-                    (1, _) => chord(
-                        device,
-                        &[Key::Control, Key::Meta],
-                        if negative {
-                            Key::LeftArrow
-                        } else {
-                            Key::RightArrow
-                        },
-                    ),
-                    (2, true) => chord(device, &[Key::Meta], Key::Tab),
-                    (3, true) => chord(device, &[], Key::Meta),
-                    _ => chord(device, &[Key::Meta], Key::Unicode('d')),
+            } if keyboard => {
+                if let Some(action) = Swipe::dock(motion, progress) {
+                    action.perform(device, cfg!(target_os = "macos"));
                 }
+            }
+            Gesture::Swipe { action } if keyboard => {
+                action.perform(device, cfg!(target_os = "macos"))
             }
             _ => {}
         }

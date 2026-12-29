@@ -31,9 +31,9 @@ afterEach(() => {
 
 it("offers only available sections while discovery is off and tracks manual scrolling", async () => {
   await render(false);
-  expect(labels()).toEqual(["共享设置","接收文件","发送文件","传输记录"]);
+  expect(labels()).toEqual(["共享设置","局域网摄像头","接收文件","发送文件","传输记录"]);
   view.findAll("[data-lan-section]").forEach((el,i) => {
-    vi.spyOn(el.element,"getBoundingClientRect").mockReturnValue({top:[-320,10,10,350][i]});
+    vi.spyOn(el.element,"getBoundingClientRect").mockReturnValue({top:[-320,-120,10,10,350][i]});
   });
   window.dispatchEvent(new Event("scroll"));
   await vi.waitFor(() => expect(view.get("nav [aria-current]").text()).toBe("接收文件"));

@@ -1,3 +1,4 @@
+import { backupFolderName } from '../src/backupFolder.ts'
 import { sha256 } from '@noble/hashes/sha2'
 import { hmac } from '@noble/hashes/hmac'
 const baidu = 'https://openapi.baidu.com/oauth/2.0/'
@@ -28,7 +29,8 @@ export function targetSettings(request) {
       directory.split('/').some(part => part === '.' || part === '..')) throw Error('invalid directory')
   const target = { provider, label, directory }
   if (provider === 'baidu') {
-    if (!/^\/apps\/[^/]+/.test(directory)) throw Error('invalid app directory')
+    if (!directory.startsWith('/apps/') || backupFolderName(directory.slice(6)) !== directory.slice(6))
+      throw Error('invalid app directory')
     return target
   }
   target.user = requireField(user)

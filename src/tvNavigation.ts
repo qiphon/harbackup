@@ -2,7 +2,7 @@ import { ref } from "vue";
 
 export const television = ref(false);
 
-const controls = "button, a[href], input, textarea, select, summary, [tabindex], [contenteditable=true]";
+const controls = "video[controls], audio[controls], button, a[href], input, textarea, select, summary, [tabindex], [contenteditable=true]";
 
 function visible(el: HTMLElement) {
   if ((el.tabIndex < 0 && !el.matches("summary:not([tabindex])")) || el.matches(":disabled") ||
@@ -31,9 +31,13 @@ function editing(el: HTMLElement, key: string) {
   return false;
 }
 
+const androidKeys: Record<number, string> = {
+  19: "ArrowUp", 20: "ArrowDown", 21: "ArrowLeft", 22: "ArrowRight", 23: "DPadCenter"
+};
+
 export function navigateTv(event: KeyboardEvent) {
-  if (event.defaultPrevented || event.isComposing || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
-  const key = event.key === "Unidentified" && event.keyCode === 23 ? "DPadCenter" : event.key;
+  if (document.fullscreenElement || event.defaultPrevented || event.isComposing || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+  const key = event.key === "Unidentified" ? androidKeys[event.keyCode] : event.key;
   if (!["ArrowUp","ArrowDown","ArrowLeft","ArrowRight","Enter","DPadCenter","Select"].includes(key)) return;
   const root = document.querySelector('dialog[open], [role=dialog][aria-modal=true]') ?? document.querySelector(".app-shell");
   if (!root) return;

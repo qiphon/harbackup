@@ -95,3 +95,14 @@ it("receives a new message, enters at the latest, and copies only on a single OK
     expect(view.text()).toContain("已复制到本机剪贴板");
   } finally { view.unmount(); }
 });
+it("handles remote key codes and sends a single OK to the focused button", () => {
+  document.body.innerHTML = '<div class="app-shell"><button>1</button><button>2</button></div>';
+  const [a,b] = Array.from(document.querySelectorAll("button"),(el,i) => place(el, i*100, 0));
+  a.focus();
+  b.onclick = vi.fn();
+  press("Unidentified", {keyCode:22});
+  expect(document.activeElement).toBe(b);
+  press("Unidentified", {keyCode:23});
+  press("Unidentified", {keyCode:23, repeat:true});
+  expect(b.onclick).toHaveBeenCalledOnce();
+});

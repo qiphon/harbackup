@@ -82,7 +82,9 @@ it("allows retry when local platform detection fails without re-pairing or grant
   await flushPromises();
   expect(wrapper.get(panel).text()).toContain("仅共享键盘");
   expect(wrapper.get(panel).text()).toContain("开启跨屏");
-  expect(invoke.mock.calls).toEqual([["screen_platform"], ["screen_platform"]]);
+  expect(invoke.mock.calls).toEqual([
+    ["screen_platform"], ["screen_platform"], ["mouse_gesture_access", { request: false }],
+  ]);
 });
 
 it("swaps devices, remembers positions and resets the layout", async () => {

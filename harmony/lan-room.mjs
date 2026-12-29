@@ -16,11 +16,14 @@ function matchesPhoto(name,b){
     case 'gif': return b.length>13&&(at(0,'GIF87a')||at(0,'GIF89a'))
     case 'bmp': return b.length>=26&&at(0,'BM')
     case 'webp': return b.length>20&&at(0,'RIFF')&&['WEBPVP8 ','WEBPVP8L','WEBPVP8X'].some(s=>at(8,s))
-    case 'avif': {
+    case 'tiff': case 'tif': case 'dng':
+      return b.length>=8&&(at(0,'II*\x00')||at(0,'MM\x00*'))
+    case 'avif': case 'heic': case 'heif': {
       if(!at(4,'ftyp')) return false
       const size=new DataView(b.buffer).getUint32(0)
       if(size<16||size>=b.length||size%4) return false
-      for(let i=8;i<size;i+=4) if(i!==12&&(at(i,'avif')||at(i,'avis'))) return true
+      const brands=/\.avif$/i.test(name.trimEnd())?['avif','avis']:['heic','heix','hevc','hevx','mif1','msf1']
+      for(let i=8;i<size;i+=4) if(i!==12&&brands.some(brand=>at(i,brand))) return true
     }
   }
   return false
@@ -38,7 +41,7 @@ export async function imagePreview(call,storage,id){
   if(await call('read',{id,offset:f.bytes})||!matchesPhoto(f.name,bytes)) throw '图片格式不符'
   return bytes.buffer
 }
-function safeName(name){
+export function safeName(name){
   name=name.trim()
   if(!name||name==='.'||name==='..'||/[\\/:*?"<>|\x00-\x1f\x7f]/.test(name)||encode(name).length>255) throw '文件名无效'
   return name
@@ -70,6 +73,9 @@ export function room(session,call,storage,transport,findPeer,log) {
     return findPeer(grant,ip)
   }
   function route({ip,path,headers,method,body}){
+    const grant=temporaryLink()
+    if(grant && (path==='/'+grant || path.startsWith('/'+grant+'/')))
+      return session.receive.web.route(path.slice(33),method,headers,body)
     const page=/^\/([a-f0-9]{32})(?:\?images=1)?$/.exec(path)
     if(page && method==='GET') {
       grantPeer(page[1],ip)
@@ -132,6 +138,7 @@ export function room(session,call,storage,transport,findPeer,log) {
         storage.setItem('lan.received',JSON.stringify([item,...history(storage)]))
         if(browser) publish(ip,item.name,item)
         else if(peer) log(peer,false,item.name,size,id)
+        else if(grant===temporaryLink()) session.receive.web.received(item)
       },
       abort:()=>discard(id)
     }

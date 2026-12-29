@@ -55,13 +55,17 @@ pub async fn list_file_backups(
     auth: State<'_, AuthSession>,
     folder: String,
     offset: usize,
+    for_upload: Option<bool>,
 ) -> Result<BackupPage, String> {
     let directory = app_directory(&folder)?;
     let (tokens, _) = auth.config_backup_credentials(&app).await?;
     tauri::async_runtime::spawn_blocking(move || {
         let client = BaiduClient::new()?;
-        let (files, has_more) =
-            client.list_file_backups(&tokens.access_token, &directory, offset)?;
+        let (files, has_more) = if for_upload.unwrap_or(false) {
+            client.list_for_upload(&tokens.access_token, &directory, offset)?
+        } else {
+            client.list_file_backups(&tokens.access_token, &directory, offset)?
+        };
         let names = files.iter().filter_map(|file| {
             let name = file.path.rsplit('/').next()?;
             (!name.starts_with("autobackup-config-")).then(|| display_name(&file.path))
@@ -145,6 +149,7 @@ pub mod android {
                 }
             }
         }
+        selection["nativeBatch"] = true.into();
         Ok(selection)
     }
 
@@ -153,39 +158,91 @@ pub mod android {
         path: PathBuf,
     }
 
-    #[tauri::command]
-    pub async fn upload_backup_file(
-        app: AppHandle,
-        auth: State<'_, AuthSession>,
-        folder: String,
+    #[derive(Deserialize)]
+    pub struct Source {
+        #[serde(default)]
+        selection: Option<String>,
         index: usize,
         name: String,
-    ) -> Result<(), String> {
-        let directory = app_directory(&folder)?;
-        let (tokens, _) = auth.config_backup_credentials(&app).await?;
-        let staged: Staged = native(
-            &app,
-            "stageBackupSource",
-            serde_json::json!({ "index": index }),
-        )
-        .await?;
-        let staged = TemporaryFile(staged.path);
-        let name = stored_name(&name);
-        let path = format!(
-            "{directory}/autobackup-file-{}-{}",
-            Uuid::new_v4(),
-            name
-        );
-        tauri::async_runtime::spawn_blocking(move || {
-            transfer(&tokens.access_token, &path, &staged.0)
-        })
-        .await
-        .map_err(|_| "文件上传任务中断。".to_owned())?
-        .map_err(|error| format!("上传失败（{error}）。"))
     }
 
-    pub(crate) fn transfer(token: &str, path: &str, local: &std::path::Path) -> Result<(), backup_storage::StorageError> {
-        transfer_open(token, path, File::open(local)?)
+    async fn send_one(
+        app: &AppHandle, auth: &AuthSession, directory: &str, item: &Source,
+        job: std::sync::Arc<crate::android_transfer::Transfer>,
+    ) -> Result<(), String> {
+        let (tokens, _) = auth.config_backup_credentials(app).await?;
+        let staged: Staged = native(
+            app, "stageBackupSource", serde_json::json!({ "index": item.index, "job": job.id, "selection": item.selection }),
+        ).await?;
+        let staged = TemporaryFile(staged.path);
+        let path = format!("{directory}/autobackup-file-{}-{}", Uuid::new_v4(), stored_name(&item.name));
+        tauri::async_runtime::spawn_blocking(move || {
+            crate::android_upload::upload(&tokens.access_token, &path, &staged.0, None, |n| {
+                job.check()?;
+                job.add(n);
+                Ok(())
+            })
+        }).await.map_err(|_| "文件上传任务中断。".to_owned())?
+          .map_err(|error| format!("上传失败（{error}）。"))
+    }
+
+    #[tauri::command]
+    pub async fn upload_backup_file(
+        app: AppHandle, auth: State<'_, AuthSession>, folder: String, index: usize, name: String,
+    ) -> Result<(), String> {
+        let directory = app_directory(&folder)?;
+        let job = crate::android_transfer::Transfer::begin(&app, "manual", Default::default(), 1).await?;
+        send_one(&app, &auth, &directory, &Source { index, name, selection: None }, job).await
+    }
+
+    // The whole selection is submitted before the screen can sleep. Sending
+    // progress to the view is best-effort, never a prerequisite for the next file.
+    #[tauri::command]
+    pub async fn upload_backup_batch(
+        app: AppHandle, auth: State<'_, AuthSession>, folder: String,
+        items: Vec<Source>, updates: tauri::ipc::Channel<serde_json::Value>,
+    ) -> Result<serde_json::Value, String> {
+        let directory = app_directory(&folder)?;
+        let job = crate::android_transfer::Transfer::begin(&app, "manual", Default::default(), items.len() as u64).await?;
+        let (tokens, _) = auth.config_backup_credentials(&app).await?;
+        let _ = updates.send(serde_json::json!({"id":job.id, "done":0, "name":""}));
+        let listing = job.clone();
+        let list_directory = directory.clone();
+        let mut known = tauri::async_runtime::spawn_blocking(move || {
+            let mut known = std::collections::HashSet::new();
+            let client = BaiduClient::new()?;
+            for offset in (0..).step_by(100) {
+                listing.check()?;
+                let (files, more) = client.list_for_upload(&tokens.access_token, &list_directory, offset)?;
+                for file in files {
+                    if !file.path.rsplit('/').next().unwrap_or("").starts_with("autobackup-config-") {
+                        known.insert(display_name(&file.path));
+                    }
+                }
+                if !more { break; }
+            }
+            Ok::<_, Error>(known)
+        }).await.map_err(|_| "读取备份目录中断。")?
+          .map_err(|_| if job.stopped() { "已停止备份。" } else { "无法核对网盘文件名，已暂停本批上传。请重试。" })?;
+        let mut failed = Vec::new();
+        let mut skipped = 0;
+        let mut saved = 0;
+        for (done, item) in items.iter().enumerate() {
+            if job.stopped() { break; }
+            let _ = updates.send(serde_json::json!({"id":job.id, "done": done, "name": item.name}));
+            let key = stored_name(&item.name);
+            if known.contains(&key) {
+                skipped += 1;
+            } else if let Err(message) = send_one(&app, &auth, &directory, item, job.clone()).await {
+                if job.stopped() { break; }
+                failed.push(serde_json::json!({"index": item.index, "message": message}));
+            } else {
+                saved += 1;
+                known.insert(key);
+            }
+            job.finish_file();
+        }
+        Ok(serde_json::json!({"saved":saved, "skipped":skipped, "failed":failed, "stopped":job.stopped()}))
     }
 
     #[derive(Deserialize)]

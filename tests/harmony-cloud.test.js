@@ -277,3 +277,11 @@ it('does not send account credentials to a failed pre-authorized OneDrive fragme
   expect(sent).toHaveLength(4)
   expect(sent.at(-1)).not.toHaveProperty('authorization')
 })
+
+it('checks every segment before authorizing a nested secondary Baidu target',()=>{
+  const target={label:'额外备份',provider:'baidu',directory:'/apps/首选/家庭 照片/2026'}
+  expect(targetSettings(target)).toEqual(target)
+  for (const directory of ['/apps/', '/apps/首选/../家庭', '/apps/首选//子目录','/apps/首选/ 尾','/apps/首选/坏:名']) {
+    expect(()=>targetSettings({...target,directory})).toThrow()
+  }
+})

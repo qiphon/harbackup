@@ -108,6 +108,9 @@ final class BrowserViewController: UIViewController, WKNavigationDelegate, WKUID
         let config = WKWebViewConfiguration()
         config.websiteDataStore = .nonPersistent()
         config.allowsInlineMediaPlayback = true
+        if let host = address.host?.lowercased(), host == "yangshipin.cn" || host.hasSuffix(".yangshipin.cn") {
+            config.mediaTypesRequiringUserActionForPlayback = []
+        }
         if let script = videoDefaults {
             config.userContentController.addUserScript(WKUserScript(
                 source: script, injectionTime: .atDocumentStart, forMainFrameOnly: false))
@@ -251,6 +254,13 @@ final class BrowserViewController: UIViewController, WKNavigationDelegate, WKUID
     }
 
     @objc private func menu() {
+        web.evaluateJavaScript("window.__autoBackupVideo && window.__autoBackupVideo.state()") { [weak self] state, _ in
+            guard let self = self, self.viewIfLoaded?.window != nil, self.presentedViewController == nil else { return }
+            self.showMenu(videoState: state as? String)
+        }
+    }
+
+    private func showMenu(videoState: String?) {
         let panel = UIAlertController(title: "浏览器操作", message: progress, preferredStyle: .alert)
         activeMenu = panel
         panel.addTextField { field in
@@ -263,6 +273,13 @@ final class BrowserViewController: UIViewController, WKNavigationDelegate, WKUID
             let raw = panel?.textFields?.first?.text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             self?.navigate(raw, scanned: false)
         })
+        if videoState == "video" || videoState == "fullscreen" {
+            let full = videoState == "fullscreen"
+            panel.addAction(UIAlertAction(title: full ? "退出全屏" : "视频全屏", style: .default) { [weak self] _ in
+                self?.web.evaluateJavaScript(full ? "window.__autoBackupVideo.exit()" : "window.__autoBackupVideo.enter()",
+                                             completionHandler: nil)
+            })
+        }
         panel.addAction(UIAlertAction(title: "扫一扫", style: .default) { [weak self] _ in
             let scanner = BrowserQrScanner()
             scanner.modalPresentationStyle = .fullScreen

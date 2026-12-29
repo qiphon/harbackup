@@ -1,0 +1,203 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>网页分享 · AutoBackup</title>
+<style>
+:root {
+  color-scheme: light dark;
+  --background:#f7f8fa; --card:#fff; --text:#17191c; --sub:#606974; --border:#dce0e5;
+  --primary:#14634e; --on-primary:white; --accent:#e3f5ed; --error:#b32629;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --background:#101113; --card:#191b1e; --text:#f3f4f6; --sub:#b0b6bf; --border:#44494f;
+    --primary:#82dfbb; --on-primary:#092c23; --accent:#18372e; --error:#ff9e9e;
+  }
+}
+* { box-sizing:border-box }
+body { margin:0; background:var(--background); color:var(--text); font:16px/1.55 system-ui,sans-serif; overflow-wrap:anywhere }
+main { max-width:720px; margin:auto; padding:clamp(12px,4vw,32px) }
+header, .tools { display:flex; align-items:center; flex-wrap:wrap; gap:8px }
+header { justify-content:space-between }
+h1 { margin:0; font-size:24px }
+.brand, #connection { color:var(--primary); font-size:14px; font-weight:650 }
+p, small { font-size:14px; margin:6px 0; color:var(--sub) }
+#connection.offline, #error { color:var(--error) }
+#feed { height:clamp(150px,43dvh,540px); margin:16px 0; padding:4px; overflow:auto; display:flex; flex-direction:column; gap:12px }
+#empty { margin:auto; text-align:center }
+article { align-self:flex-start; max-width:90%; border-radius:14px; padding:10px 14px; background:var(--card); border:1px solid var(--border) }
+article.mine { align-self:flex-end; background:var(--accent); border-color:transparent }
+.content { white-space:pre-wrap; user-select:text }
+textarea, button, a { font:inherit; border:1px solid var(--border); color:inherit; background:var(--card); border-radius:10px; padding:10px 14px }
+textarea, progress { width:100%; resize:vertical; accent-color:var(--primary) }
+button, a { min-height:44px; cursor:pointer; font-size:14px; font-weight:550; text-decoration:none }
+article button, a { display:inline-block; color:var(--primary); min-height:34px; margin-top:6px; padding:5px 9px }
+:focus-visible { outline:2px solid var(--primary); outline-offset:2px }
+button:disabled { opacity:.55; cursor:default }
+#chat { background:var(--primary); color:var(--on-primary); border-color:transparent; margin-left:auto }
+@media (max-width:480px) { .tools button { flex:1 0 auto; padding:9px } }
+</style>
+<main>
+  <div class="brand">AutoBackup</div>
+  <header><h1>网页分享</h1><span id="connection" role="status">正在连接…</span></header>
+  <p>链接自开启起 15 分钟有效。持有链接的人都能看到本次分享，请勿发送敏感内容。</p>
+  <div id="feed" role="log" aria-label="分享记录" tabindex="0">
+    <p id="empty">还没有消息。和对方聊聊，或互发剪贴板文字和文件。</p>
+  </div>
+  <textarea id="draft" rows="3" aria-label="消息" placeholder="输入消息或粘贴剪贴板文字"></textarea>
+  <div class="tools">
+    <input id="files" type="file" multiple hidden>
+    <button id="select">发送文件</button>
+    <button id="clipboard" disabled>发送剪贴板</button>
+    <button id="chat" disabled>发送消息</button>
+  </div>
+  <p id="status" role="status"></p>
+  <progress hidden aria-label="上传进度"></progress>
+  <p id="error" role="alert"></p>
+</main>
+<script>
+const byId = id => document.getElementById(id);
+const base = location.pathname;
+const feed = byId("feed"), draft = byId("draft"), files = byId("files");
+const connection = byId("connection"), error = byId("error"), notice = byId("status");
+const progress = document.querySelector("progress");
+let after = 0, polling = false, sending = false;
+
+async function copy(content) {
+  try {
+    await navigator.clipboard.writeText(content.textContent);
+  } catch {
+    // Plain HTTP on a LAN usually lacks the Clipboard API.
+    getSelection().selectAllChildren(content);
+    if (!document.execCommand?.("copy")) {
+      notice.textContent = "文字已选中，请使用系统菜单复制。";
+      return;
+    }
+  }
+  notice.textContent = "已复制到剪贴板。";
+}
+
+function render(item) {
+  const row = document.createElement("article");
+  const label = document.createElement("small");
+  const content = document.createElement("div");
+  const mine = item.from === "web";
+  if (mine) row.className = "mine";
+  label.textContent = (mine ? "网页端" : "应用端") +
+    (item.kind === "clipboard" ? " · 剪贴板" : item.kind === "file" ? " · 文件" : "");
+  content.className = "content";
+  content.textContent = item.text;
+  row.append(label, content);
+  if (item.kind !== "file") {
+    const button = document.createElement("button");
+    button.textContent = "复制文字";
+    button.onclick = () => copy(content);
+    row.append(button);
+  } else if (!mine) {
+    const link = document.createElement("a");
+    link.href = base + "/downloads/" + encodeURIComponent(item.id);
+    link.download = item.text;
+    link.textContent = "下载文件";
+    row.append(link);
+  }
+  feed.append(row);
+  while (feed.childElementCount > 100) feed.firstElementChild.remove();
+  after = item.seq;
+}
+
+async function refresh() {
+  if (polling) return;
+  polling = true;
+  try {
+    const response = await fetch(base + "/messages?after=" + after, { cache: "no-store" });
+    if (!response.ok) throw Error();
+    const updates = await response.json();
+    connection.className = "";
+    connection.textContent = "已连接";
+    if (updates.length) {
+      const follow = feed.scrollHeight - feed.scrollTop - feed.clientHeight < 48;
+      byId("empty")?.remove();
+      updates.forEach(render);
+      if (follow || updates[updates.length - 1].from === "web") feed.scrollTop = feed.scrollHeight;
+    }
+  } catch {
+    connection.className = "offline";
+    connection.textContent = "连接中断，请检查网络或重新获取链接";
+  } finally {
+    polling = false;
+  }
+}
+
+function buttons() {
+  byId("chat").disabled = byId("clipboard").disabled = sending || !draft.value.trim();
+}
+async function send(kind) {
+  const text = draft.value;
+  if (sending || !text.trim()) return;
+  sending = true;
+  buttons();
+  error.textContent = notice.textContent = "";
+  try {
+    const response = await fetch(base + "/messages", {
+      method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ kind, text }),
+    });
+    if (!response.ok) {
+      error.textContent = response.status === 413 ? "文字不能超过 64 KiB" : await response.text();
+      return;
+    }
+    if (draft.value === text) draft.value = "";
+    await refresh();
+  } catch {
+    error.textContent = "发送失败，请检查连接后重试。";
+  } finally {
+    sending = false;
+    buttons();
+  }
+}
+
+function upload(file) {
+  return new Promise((resolve, reject) => {
+    const request = new XMLHttpRequest();
+    request.open("PUT", base + "/files/" + encodeURIComponent(file.name));
+    request.upload.onprogress = e => { if (e.lengthComputable) progress.value = e.loaded / e.total; };
+    request.onload = () => request.status === 201 ? resolve() : reject(request.responseText || "上传失败");
+    request.onerror = () => reject("连接中断，请重新选择文件");
+    request.send(file);
+  });
+}
+
+byId("select").onclick = () => files.click();
+files.onchange = async () => {
+  const batch = Array.from(files.files);
+  files.value = "";
+  byId("select").disabled = true;
+  progress.hidden = false;
+  error.textContent = "";
+  for (const [index, file] of batch.entries()) {
+    progress.value = 0;
+    notice.textContent = "正在发送 " + (index + 1) + " / " + batch.length + " · " + file.name;
+    try {
+      await upload(file);
+      await refresh();
+    } catch (reason) {
+      error.textContent += file.name + " · " + reason + " ";
+    }
+  }
+  progress.hidden = true;
+  notice.textContent = error.textContent ? "" : "文件已发送。";
+  byId("select").disabled = false;
+};
+draft.oninput = buttons;
+draft.onkeydown = e => {
+  if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
+    e.preventDefault();
+    send("chat");
+  }
+};
+byId("chat").onclick = () => send("chat");
+byId("clipboard").onclick = () => send("clipboard");
+refresh();
+setInterval(() => { if (!document.hidden) refresh(); }, 1000);
+</script>
+</html>

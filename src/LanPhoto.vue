@@ -4,7 +4,7 @@ import { computed, nextTick, onUnmounted, ref, watch } from "vue";
 import { previewable, receivedPhoto } from "./lanPhoto";
 import PhotoPreview from "./PhotoPreview.vue";
 
-const props = defineProps<{ name: string; bytes: number; source?: string | File; compact?: boolean }>();
+const props = defineProps<{ name: string; bytes: number; source?: string | File; compact?: boolean; link?: string }>();
 const button = ref<HTMLButtonElement>();
 const dialog = ref<HTMLDialogElement>();
 const url = ref("");
@@ -33,7 +33,7 @@ async function open() {
   window.addEventListener("autobackup-back", back, true);
 }
 onUnmounted(close);
-watch(() => props.source, () => { close(); failed.value = false; });
+watch([() => props.source, () => props.link], () => { close(); failed.value = false; });
 
 // A history may contain 100 messages and several hidden peer conversations.
 // Load only visible rows and release decoded images once they scroll away.
@@ -46,7 +46,7 @@ watch(button, (el, _, cleanup) => {
   cleanup(() => observer.disconnect());
 });
 const needed = computed(() => available.value && !failed.value && (visible.value || opened.value));
-watch([needed, () => props.source, () => props.name], async ([load, source, name], _, cleanup) => {
+watch([needed, () => props.source, () => props.name, () => props.link], async ([load, source, name, link], _, cleanup) => {
   if (!load || !source) return;
   let stale = false;
   cleanup(() => {
@@ -59,7 +59,7 @@ watch([needed, () => props.source, () => props.name], async ([load, source, name
     const type = "image/" + (ext === "jpg" ? "jpeg" : ext);
     let image: Blob;
     if (typeof source === "string") {
-      const data = await receivedPhoto(source, () => !stale);
+      const data = await receivedPhoto(source, () => !stale, link);
       if (stale) return;
       if (!data || data.byteLength !== props.bytes) throw new Error("Incomplete image");
       image = new Blob([data], { type });

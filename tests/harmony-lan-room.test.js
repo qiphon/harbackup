@@ -69,3 +69,18 @@ it('denies room uploads without the access code and rejects traversal before wri
   await expect(host.receive({...request,path:'/room/upload/..%2Fprivate',size:2})).rejects.toBeTruthy()
   expect(files.size).toBe(0)
 })
+
+it.each([
+  ['dng','49492a0008000000'],['tiff','4d4d002a00000008'],
+  ['heic','0000001066747970686569630000000000000000'],
+  ['heif','00000010667479706d6966310000000000000000']
+])('previews a received %s only when its header matches the image family',async(ext,hex)=>{
+  const {storage,call,files}=setup()
+  const id=token()
+  const bytes=Buffer.from(hex,'hex')
+  storage.setItem('lan.received',JSON.stringify([{id,name:'image.'+ext,bytes:bytes.length}]))
+  files.set(id,bytes.toString('base64'))
+  expect(Buffer.from(await imagePreview(call,storage,id))).toEqual(bytes)
+  files.set(id,Buffer.alloc(bytes.length).toString('base64'))
+  await expect(imagePreview(call,storage,id)).rejects.toBeTruthy()
+})

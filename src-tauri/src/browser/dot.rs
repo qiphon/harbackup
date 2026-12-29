@@ -67,4 +67,19 @@ mod tests {
         std::fs::write(&file, "[0,0];bad()").unwrap();
         assert_eq!(position(&file), "[10000,7200]");
     }
+
+    #[test]
+    fn accepts_only_supported_button_colors_and_diameters() {
+        for size in [44, 58, 88] {
+            assert!(crate::browser::valid_dot("#aAbB10", size));
+        }
+        for (color, size) in [
+            ("red", 58),
+            ("#aaaaa'", 60),
+            ("#123456", 43),
+            ("#123456", 89),
+        ] {
+            assert!(!crate::browser::valid_dot(color, size));
+        }
+    }
 }

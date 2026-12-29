@@ -58,7 +58,7 @@ struct UploadedPart {
 }
 
 impl BaiduClient {
-    /// Upload a seekable, stable source. The destination parent directory must already exist.
+    /// Upload a seekable, stable source. Missing backup directories are created on demand.
     /// The caller selects a part size supported by its Baidu application and account.
     pub fn upload(
         &self,
@@ -80,7 +80,31 @@ impl BaiduClient {
         source: &mut (impl Read + Seek),
         part_size: usize,
         checkpoint: Option<&UploadCheckpoint>,
+        save: impl FnMut(&UploadCheckpoint) -> std::io::Result<()>,
+    ) -> Result<RemoteFile, Error> {
+        self.upload_observed(
+            access_token,
+            path,
+            source,
+            part_size,
+            checkpoint,
+            save,
+            |_| Ok(()),
+        )
+    }
+
+    /// Report remotely acknowledged bytes after each batch. Zero-byte calls
+    /// are cancellation points during hashing and before the final commit.
+    #[allow(clippy::too_many_arguments)]
+    pub fn upload_observed(
+        &self,
+        access_token: &str,
+        path: &str,
+        source: &mut (impl Read + Seek),
+        part_size: usize,
+        checkpoint: Option<&UploadCheckpoint>,
         mut save: impl FnMut(&UploadCheckpoint) -> std::io::Result<()>,
+        mut progress: impl FnMut(u64) -> std::io::Result<()>,
     ) -> Result<RemoteFile, Error> {
         if access_token.is_empty() {
             return Err(Error::InvalidInput("access token"));
@@ -101,6 +125,7 @@ impl BaiduClient {
             return Err(Error::InvalidInput("part size"));
         }
 
+        let (directory, _) = path.rsplit_once('/').expect("validated file path");
         let size = source.seek(SeekFrom::End(0))?;
         if size == 0 {
             return Err(Error::InvalidInput("empty file"));
@@ -111,6 +136,7 @@ impl BaiduClient {
         let mut remaining = size;
         let mut content_hash = md5::Context::new();
         while remaining > 0 {
+            progress(0)?;
             let len = remaining.min(buffer.len() as u64) as usize;
             source.read_exact(&mut buffer[..len])?;
             checksums.push(checksum(&buffer[..len]));
@@ -130,8 +156,9 @@ impl BaiduClient {
                 return Err(Error::InvalidInput("checkpoint does not match the file"));
             }
             if saved.finalizing
-                && let Some(file) =
-                    self.confirm_pending_create(access_token, path, size, &content_md5)?
+                && let Some(file) = self.with_backup_directory(access_token, directory, || {
+                    self.confirm_pending_create(access_token, path, size, &content_md5)
+                })?
             {
                 return Ok(file);
             }
@@ -159,10 +186,13 @@ impl BaiduClient {
                 "precreate",
             )
         };
-        let prepared = match precreate(checkpoint.map(|saved| saved.upload_id.as_str())) {
-            Err(Error::UploadSessionExpired) if checkpoint.is_some() => precreate(None)?,
-            result => result?,
-        };
+        progress(0)?;
+        let prepared = self.with_backup_directory(access_token, directory, || {
+            match precreate(checkpoint.map(|saved| saved.upload_id.as_str())) {
+                Err(Error::UploadSessionExpired) if checkpoint.is_some() => precreate(None),
+                result => result,
+            }
+        })?;
         let response: Prepared = decode(prepared.clone(), "precreate")?;
         if response.return_type == 2 && response.uploadid.is_empty() {
             return confirm_file(decode(prepared, "precreate file metadata")?, path, size);
@@ -228,8 +258,14 @@ impl BaiduClient {
         // requests must finish before a retry can reuse this upload ID.
         let width = MAX_PARALLEL_PARTS.min(MAX_BUFFER_BYTES / part_size);
         for batch in parts.chunks(width) {
+            progress(0)?;
+            let acknowledged = batch
+                .iter()
+                .map(|&index| (size - index as u64 * part_size as u64).min(part_size as u64))
+                .sum::<u64>();
             if let [index] = batch {
                 send_part(*index, read_part(*index)?)?;
+                progress(acknowledged)?;
                 continue;
             }
             std::thread::scope(|scope| -> Result<(), Error> {
@@ -249,24 +285,27 @@ impl BaiduClient {
                 }
                 Ok(())
             })?;
+            progress(acknowledged)?;
         }
-
+        progress(0)?;
         state.finalizing = true;
         save(&state).map_err(Error::CheckpointIo)?;
-        let created = netdisk_response(
-            self.http
-                .post(endpoint(&self.netdisk, FILE_API)?)
-                .query(&[("method", "create"), ("access_token", access_token)])
-                .form(&[
-                    ("path", path),
-                    ("size", &size_string),
-                    ("isdir", "0"),
-                    ("rtype", "0"),
-                    ("uploadid", &state.upload_id),
-                    ("block_list", &block_list),
-                ]),
-            "create",
-        )?;
+        let created = self.with_backup_directory(access_token, directory, || {
+            netdisk_response(
+                self.http
+                    .post(endpoint(&self.netdisk, FILE_API)?)
+                    .query(&[("method", "create"), ("access_token", access_token)])
+                    .form(&[
+                        ("path", path),
+                        ("size", &size_string),
+                        ("isdir", "0"),
+                        ("rtype", "0"),
+                        ("uploadid", &state.upload_id),
+                        ("block_list", &block_list),
+                    ]),
+                "create",
+            )
+        })?;
         confirm_file(decode(created, "create")?, path, size)
     }
 

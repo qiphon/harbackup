@@ -1,3 +1,3 @@
 export function isPhoto(name: string) {
-  return /\.(png|jpe?g|webp|gif|bmp|avif)$/i.test(name.trimEnd());
+  return /\.(png|jpe?g|webp|gif|bmp|avif|heic|heif|dng|tiff?)$/i.test(name.trimEnd());
 }

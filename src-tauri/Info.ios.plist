@@ -9,7 +9,7 @@
     <key>NSBonjourServices</key>
     <array><string>_autobackup._tcp</string></array>
     <key>NSLocalNetworkUsageDescription</key>
-    <string>AutoBackup uses your local network to transfer files directly between your devices.</string>
+    <string>AutoBackup uses your local network to transfer files between your devices and preview cameras you select.</string>
     <key>NSCameraUsageDescription</key>
     <string>使用相机扫描二维码，在应用内浏览器中打开网址。</string>
     <key>NSPhotoLibraryUsageDescription</key>

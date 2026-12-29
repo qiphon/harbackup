@@ -2,13 +2,13 @@
 import { television } from "./tvNavigation";
 import { nextTick, onMounted, onUnmounted, ref, shallowRef, watch } from "vue";
 import {
-  Cable, ChevronDown, Clipboard, Download, Globe, History, ListTree, MessageCircle,
+  Cable, Cctv, FolderSync, ChevronDown, Clipboard, Download, Globe, History, ListTree, MessageCircle,
   Monitor, MousePointer2, Network, Radio, ScreenShare, Send, Settings, Upload
 } from "@lucide/vue";
 
 const icons: Record<string, typeof Settings> = {
-  共享设置: Settings, 曾连接的设备: History, 浏览器互传: Globe, 设备配对: Cable,
-  附近设备: Radio, 已连接: Monitor, 聊天记录: MessageCircle, 键鼠共享: MousePointer2,
+  共享设置: Settings, 局域网摄像头: Cctv, 曾连接的设备: History, 浏览器互传: Globe, 设备配对: Cable,
+  附近设备: Radio, 已连接: Monitor, 相册与文件: FolderSync, 聊天记录: MessageCircle, 键鼠共享: MousePointer2,
   屏幕投送: ScreenShare, 文件与文字: Send, 剪贴板: Clipboard, 接收文件: Download,
   发送文件: Upload, 传输记录: History
 };

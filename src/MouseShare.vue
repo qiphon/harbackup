@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import MacGestureAccess from "./MacGestureAccess.vue";
 import FeaturePanel from "./FeaturePanel.vue";
 import { MousePointer2, Laptop, RotateCcw, ArrowRight, Keyboard, Clipboard } from "@lucide/vue";
 import { computed, nextTick, onBeforeUnmount, onMounted, onUnmounted, ref, watch } from "vue";
@@ -11,7 +12,7 @@ import { useSharedInput, type InputPreference, type InputPreferences } from "./s
 import WindowsAdmin from "./WindowsAdmin.vue";
 
 type Peer = { name: string; link: string };
-const props = withDefaults(defineProps<{ peers: Peer[]; activeLink?: string; visible?: boolean; preferences?: InputPreferences }>(), {visible:true});
+const props = withDefaults(defineProps<{ peers: Peer[]; activeLink?: string; visible?: boolean; keyboardRequest?: string | null; preferences?: InputPreferences }>(), {visible:true});
 const emit = defineEmits<{ pick: [link: string]; inputState:[status:string] }>();
 const panel = ref<HTMLElement>();
 const platform = ref("");
@@ -181,12 +182,23 @@ let flushKeys: (() => void) | undefined;
 const {keyboard, starting, clips, clipError, strokes, toggleClips, reset, forwardKey, insertText, inputFallback, composed} =
   useSharedInput(selected, platform, stop, () => flushKeys?.());
 
+// Keep the user's choice for the next crossing, but never capture keys or
+// enable gesture shortcuts before this crossing's keyboard probe succeeds.
+const keyboardActive = ref(false);
+const keyboardDeferred = ref(false);
+const grantPending = ref(false);
+const keyboardHint = "请在对方电脑上点「允许对方同时控制键盘」，下次跨屏时自动重试。若没有此选项，请更新对方客户端。";
+const keyboardRequested = computed(() => mode.value === "receive" && !keyboard.value &&
+  !grantPending.value && props.keyboardRequest === selected.value);
+
 const inUse = computed(() => mode.value !== "idle" || clips.value);
 defineExpose({ panel, inUse });
 const summary = computed(() => {
   if (!inUse.value) return "";
   const parts = [];
-  if (mode.value === "receive") parts.push(onlyKeys.value ? "接收键盘" : keyboard.value ? "接收键鼠" : "接收鼠标");
+  if (grantPending.value) parts.push("正在确认授权");
+  else if (keyboardRequested.value) parts.push("请求键盘授权");
+  else if (mode.value === "receive") parts.push(onlyKeys.value ? "接收键盘" : keyboard.value ? "接收键鼠" : "接收鼠标");
   else if (mode.value !== "idle") parts.push(mode.value === "typing" ? "共享键盘" : "跨屏已开启");
   if (clips.value) parts.push("剪贴板同步中");
   return [peer.value?.name, ...parts].join(" · ");
@@ -268,15 +280,20 @@ let crossingTrace: ReturnType<typeof beginTrace> | undefined;
 const background = ref(false);
 const gestureTapUnavailable = ref(false);
 let nativeSession: number | undefined;
+let padSession: number | undefined;
+type Swipe = {kind:"swipe"; action:"nextApp" | "previousApp" | "spaceLeft" | "spaceRight" | "overview" | "desktop"};
 type ControlSample = Sample & {
   background?: boolean;
   session?: number;
   gestureTap?: boolean;
+  swipe?: Swipe;
 };
 function releaseInput(session: number) {
   void invoke("mouse_position", { mode:"release", target:null, session }).catch(() => {});
 }
 function endCapture() {
+  if (padSession !== undefined) releaseInput(padSession);
+  padSession = undefined;
   if (nativeSession !== undefined) releaseInput(nativeSession);
   nativeSession = undefined;
   background.value = false;
@@ -304,6 +321,7 @@ function stop(message = "", keepClipboard = false) {
   generation++;
   endCapture();
   flushKeys = undefined;
+  keyboardActive.value = keyboardDeferred.value = grantPending.value = false;
   reset(keepClipboard);
   clearTimeout(timer);
   if (mode.value === "receive") void invoke("mouse_lease", { stop: true }).catch(() => {});
@@ -331,7 +349,7 @@ function escape(event: KeyboardEvent) {
   }
 }
 function captureKey(event: KeyboardEvent) {
-  if (mode.value !== "control" || background.value || !keyboard.value || document.hidden) return;
+  if (mode.value !== "control" || background.value || !keyboardActive.value || document.hidden) return;
   // A click or webview activation can leave focus on the document. Never
   // forward keys from other fields, dialogs or the local settings page.
   const target = event.target;
@@ -350,7 +368,7 @@ function activating() {
 }
 function restoreFocus() {
   if (mode.value !== "control" || background.value || document.hidden) return;
-  if (keyboard.value) input.value?.focus({preventScroll:true});
+  if (keyboardActive.value) input.value?.focus({preventScroll:true});
   else if (!props.visible) captureSurface.value?.focus({preventScroll:true});
 }
 function focused() {
@@ -378,7 +396,7 @@ function button(event: MouseEvent) {
 function fail(id: number, reason: unknown) {
   if (generation === id) stop(typeof reason === "string" ? reason : "鼠标共享已中断。");
 }
-async function allow(typing = false) {
+async function allow(typing = false, upgrade = false) {
   if (!peer.value || mode.value !== "idle") return;
   const id = ++generation;
   onlyKeys.value = typing;
@@ -386,11 +404,17 @@ async function allow(typing = false) {
   mode.value = "receive";
   error.value = "";
   try {
-    await invoke("mouse_allow", { link: selected.value, ...(keyboard.value ? { keyboard: true } : {}), ...(typing ? { typing:true } : {}) });
+    grantPending.value = true;
+    await invoke("mouse_allow", {
+      link: selected.value, ...(keyboard.value ? { keyboard: true } : {}),
+      ...(typing ? { typing:true } : {}), ...(upgrade ? { upgrade:true } : {}),
+    });
     if (generation !== id) {
       if (mode.value !== "receive") void invoke("mouse_lease", { stop:true }).catch(() => {});
       return;
     }
+    grantPending.value = false;
+    if (upgrade && remembered.value) remember(true);
     async function renew() {
       if (generation !== id) return;
       try {
@@ -406,16 +430,18 @@ async function allow(typing = false) {
 }
 
 function enableKeyboard() {
-  if (!peer.value || keyboard.value || enterRequested.value || (mode.value !== "receive" && mode.value !== "armed")) return;
+  if (!peer.value || keyboard.value || grantPending.value || enterRequested.value || (mode.value !== "receive" && mode.value !== "armed")) return;
   const receive = mode.value === "receive";
-  // Replace the mouse-only subscription or handshake. Do not reuse its permissions.
+  // Switch the local lease timer, keeping an active receiver and drag intact.
   generation++;
   clearTimeout(timer);
   mode.value = "idle";
   keyboard.value = true;
-  if (receive) void allow();
-  else arm();
-  if (remembered.value) remember(true);
+  if (receive) void allow(false, true);
+  else {
+    arm();
+    if (remembered.value) remember(true);
+  }
 }
 
 // Focus is the boundary for keyboard-only sharing. No global key hooks or
@@ -463,7 +489,7 @@ function arm() {
   if (!peer.value || mode.value !== "idle") return;
   const id = ++generation;
   const link = selected.value;
-  const options = keyboard.value ? { keyboard: true } : {};
+  const requestKeyboard = keyboard.value;
   const vertical = side.value === "top" || side.value === "bottom";
   const forward = side.value === "right" || side.value === "bottom";
   mode.value = "armed";
@@ -479,24 +505,27 @@ function arm() {
   const position = (mode: string, target?: number[], delay?: number) =>
     invoke<ControlSample>("mouse_position", { mode, target: target ?? null,
       ...(delay ? { delay } : {}),
-      ...(mode === "capture" ? { keyboard: !!options.keyboard } : {}),
-      ...(nativeSession !== undefined ? { session: nativeSession } : {}) });
+      ...(mode === "capture" || mode === "touchpad" ? { keyboard: keyboardActive.value } : {}),
+      ...(nativeSession !== undefined ? { session: nativeSession } : {}),
+      ...(mode === "move" && padSession !== undefined ? {session:padSession} : {}) });
   const clamp = (n: number) => Math.max(0, Math.min(65535, Math.round(n)));
-  async function send(gesture?: ReturnType<typeof takeZoom>) {
+  async function send(gesture?: ReturnType<typeof takeZoom> | Swipe) {
     const packet = { x, y, buttons, wheel: Math.trunc(wheel) || 0, horizontal: Math.trunc(horizontal) || 0,
       ...(gesture ? {gesture} : {}),
-      ...(strokes.length && !changes.length ? {stroke:strokes.shift()} : {}) };
+      ...(keyboardActive.value && strokes.length && !changes.length ? {stroke:strokes.shift()} : {}) };
     wheel -= packet.wheel;
     horizontal -= packet.horizontal;
-    challenge = await invoke<string>("mouse_send", { ...options, link, challenge, packet });
+    challenge = await invoke<string>("mouse_send", {
+      ...(keyboardActive.value ? { keyboard:true } : {}), link, challenge, packet,
+    });
     lastSent = performance.now();
   }
   function returned() {
-    nativeSession = undefined;
-    background.value = false;
+    endCapture();
     entryBlurred = false;
     record("cross_screen", "ok", { step: "return" });
     strokes.length = 0;
+    keyboardActive.value = false;
     mode.value = "armed";
     ready = false;
     resetZoom();
@@ -507,7 +536,8 @@ function arm() {
     // Rust paces these heartbeats. They own the lease, never the frame clock.
     while (generation === id && nativeSession === session) {
       const current = await position("renew");
-      if (current.session !== session) return;
+      if (current.session !== session || nativeSession !== session || generation !== id) return;
+      if (current.gestureTap !== undefined) gestureTapUnavailable.value = !current.gestureTap;
     }
   }
   async function tick(delay?: number) {
@@ -547,8 +577,17 @@ function arm() {
           enterRequested.value = true;
           overshoot = 0;
           stage = "handshake";
-          challenge = await invoke<string>("mouse_send", { ...options, link, challenge: "", packet: null });
+          // Only a refused/unsupported empty keyboard probe returns null.
+          // A pointer fallback still needs its own explicit grant and challenge.
+          const probe = { link, challenge: "", packet: null };
+          const keys = requestKeyboard
+            ? await invoke<string | null>("mouse_send", { ...probe, keyboard:true })
+            : null;
           if (id !== generation) return;
+          challenge = keys ?? await invoke<string>("mouse_send", probe);
+          if (id !== generation) return;
+          keyboardActive.value = keys !== null;
+          keyboardDeferred.value = requestKeyboard && !keyboardActive.value;
           const entry = direct ? 32768 : forward ? 512 : 65023;
           const offset = direct ? 32768 : edge?.offset ?? 32768;
           x = vertical ? offset : entry;
@@ -570,7 +609,19 @@ function arm() {
             if (id !== generation) return releaseInput(session);
             nativeSession = session;
             gestureTapUnavailable.value = gestureTap === false;
-          } else if (entryBlurred || document.hidden) throw "控制窗口已失去焦点。";
+          } else {
+            if (platform.value === "windows" && keyboardActive.value) {
+              // Only subscribe after an authenticated entry. Missing precision
+              // touchpad support must not prevent normal mouse/keyboard use.
+              const pad = await position("touchpad").catch(() => undefined);
+              if (id !== generation) {
+                if (pad?.session !== undefined) releaseInput(pad.session);
+                return;
+              }
+              padSession = pad?.session;
+            }
+            if (entryBlurred || document.hidden) throw "控制窗口已失去焦点。";
+          }
           crossingTrace?.("ok", "control");
           crossingTrace = undefined;
           edgeAttempt = false;
@@ -584,7 +635,7 @@ function arm() {
             const session = nativeSession;
             stage = "backgroundInput";
             const stream = invoke<boolean>("mouse_stream", {
-              session, link, challenge, route:{display:source, vertical, forward, x, y, keyboard:!!options.keyboard},
+              session, link, challenge, route:{display:source, vertical, forward, x, y, keyboard:keyboardActive.value},
             });
             void renewPanel(session).catch(error => {
               if (nativeSession === session) fail(id, error);
@@ -618,7 +669,8 @@ function arm() {
         else overshoot += Math.max(0, outward - remaining);
         const back = overshoot >= (buttons ? 64 : 6) * source[4];
         if (back) strokes.length = 0;
-        const gesture = takeZoom(back);
+        const swipe = !back && keyboardActive.value && padSession !== undefined ? delta.swipe : undefined;
+        const gesture = swipe ?? takeZoom(back);
         const pending = changes.length || strokes.length || Math.trunc(wheel) || Math.trunc(horizontal) || gesture;
         buttons = back ? 0 : changes.shift() ?? buttons;
         // Keep the receiver lease alive while dragging, without driving the
@@ -649,6 +701,7 @@ function arm() {
       // A failed edge is consumed. Require an inward move and another crossing
       // (or explicit entry) before requesting a fresh challenge for this peer.
       ready = false;
+      keyboardActive.value = false;
       endCapture();
       mode.value = "armed";
       enterRequested.value = false;
@@ -735,6 +788,7 @@ onUnmounted(() => {
         如需重启后恢复共享，请在配对时勾选「自动配对」，并让对方同意。
       </small>
       <p v-if="preferenceError" role="alert">{{ preferenceError }}</p>
+      <MacGestureAccess v-if="platform === 'macos' && (mode === 'idle' || mode === 'armed')" />
       <template v-if="mode === 'idle'">
         <div class="directions">
           <div>
@@ -791,17 +845,21 @@ onUnmounted(() => {
       </div>
       <p v-else-if="mode === 'checking'" role="status">正在确认控制窗口焦点…</p>
       <template v-else-if="mode === 'control' && background">
-        <p role="status">正在控制 {{ peer?.name }} · 移回{{ opposite[side] }}边缘返回</p>
-        <small v-if="gestureTapUnavailable" role="status">部分多指手势无法转发。请在 macOS「隐私与安全性」的「辅助功能」中允许 AutoBackup，再重新跨屏。</small>
+        <p role="status">正在控制 {{ peer?.name }}{{ keyboardActive ? " · 键盘共享中" : " · 仅鼠标" }} · 移回{{ opposite[side] }}边缘返回</p>
+        <small v-if="keyboardDeferred" role="status">{{ keyboardHint }}</small>
+        <small v-if="gestureTapUnavailable" role="status">部分多指手势无法转发。请检查 Mac「隐私与安全性」中的「辅助功能」和「输入监控」，退出并重新打开 AutoBackup。</small>
         <button type="button" @click="stopByUser">停止跨屏（Esc）</button>
       </template>
       <Teleport v-else-if="mode === 'control'" to="body" :disabled="visible">
         <div ref="captureSurface" tabindex="-1" class="capture" role="status" @contextmenu.prevent
           @mousedown.prevent="button" @mouseup.prevent="button" @auxclick.prevent
           @wheel.stop.prevent="scroll">
-          <textarea v-if="keyboard" class="ime" aria-label="跨屏键盘输入" ref="input" @keydown="forwardKey" @beforeinput="insertText"
+          <textarea v-if="keyboardActive" class="ime" aria-label="跨屏键盘输入" ref="input" @keydown="forwardKey" @beforeinput="insertText"
             autocapitalize="off" autocomplete="off" :spellcheck="false" @compositionend="composed" @input="inputFallback" @paste.prevent />
-          正在控制 {{ peer?.name }}{{ keyboard ? " · 键盘共享中" : " · 仅鼠标" }}{{ clips ? " · 剪贴板同步中" : "" }} · 移回{{ opposite[side] }}边缘返回，按 Esc 停止
+          <div>
+            正在控制 {{ peer?.name }}{{ keyboardActive ? " · 键盘共享中" : " · 仅鼠标" }}{{ clips ? " · 剪贴板同步中" : "" }} · 移回{{ opposite[side] }}边缘返回，按 Esc 停止
+            <p v-if="keyboardDeferred">{{ keyboardHint }}</p>
+          </div>
         </div>
       </Teleport>
       <template v-else-if="onlyKeys">
@@ -818,9 +876,13 @@ onUnmounted(() => {
         <button v-if="mode === 'armed'" type="button" class="primary" :disabled="enterRequested" @click="enterRequested = true">
           <MousePointer2 :size="16"/>{{ enterRequested ? '正在连接…' : '直接进入对方屏幕' }}
         </button>
-        <small v-if="keyboard">键盘共享已开启</small>
+        <small v-if="grantPending">正在确认授权…</small>
+        <small v-else-if="keyboard && mode === 'receive'">已允许键盘输入。对方下次跨屏时生效。</small>
+        <small v-else-if="keyboardDeferred" role="status">上次仅连接了鼠标。{{ keyboardHint }}</small>
+        <small v-else-if="keyboard">已选择键盘跨屏，连接时将验证对方授权。</small>
         <template v-else>
-          <small>当前仅共享鼠标。两端都需开启键盘共享。</small>
+          <small v-if="keyboardRequested" role="status">{{ peer?.name }} 请求同时使用键盘。允许后，对方下次跨屏时可输入文字和快捷键。</small>
+          <small v-else>当前仅共享鼠标。两端都需开启键盘共享。</small>
           <button :disabled="enterRequested" @click="enableKeyboard">{{ mode === "receive" ? "允许对方同时控制键盘" : "同时开启键盘跨屏" }}</button>
         </template>
         <button @click="stopByUser">停止共享鼠标（Esc）</button>

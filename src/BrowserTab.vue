@@ -50,6 +50,10 @@ function reloadPreferences() {
   } catch { /* Ignore invalid legacy settings. */ }
 }
 reloadPreferences();
+const foreground = computed(() => {
+  const rgb = parseInt(color.value.slice(1), 16);
+  return (rgb >> 16) * 299 + ((rgb >> 8) & 255) * 587 + (rgb & 255) * 114 > 145000 ? "black" : "white";
+});
 const uaError = computed(() => mode.value === "custom" &&
   (!custom.value.trim() || !/^[ -~]{1,512}$/.test(custom.value))
   ? "请输入 1–512 个可打印的英文字符，不能包含换行。" : "");
@@ -64,11 +68,15 @@ const homepage = ref(savedHomepage() ?? defaultHomepage);
 const homeSaved = ref(false);
 const homeError = ref("");
 const emit = defineEmits<{ homepageSaved: []; preferencesSaved: [] }>();
+function clearHomeFeedback() {
+  homeSaved.value = false;
+  homeError.value = "";
+}
+watch(address, clearHomeFeedback, { flush: "sync" });
 function loadHomepage() {
   homepage.value = savedHomepage() ?? defaultHomepage;
   address.value = homepage.value;
-  homeSaved.value = false;
-  homeError.value = "";
+  clearHomeFeedback();
 }
 function setHome(value: string) {
   try {
@@ -310,7 +318,7 @@ defineExpose({ openWindow, showTools, refreshHomeBookmarks });
           <legend>浏览器小圆点</legend>
           <label>颜色 <input type="color" v-model="color" /></label>
           <label>大小 {{ diameter }} px <input type="range" min="44" max="88" v-model.number="diameter" /></label>
-          <span aria-hidden="true" :style="{background:color,width:diameter+'px',height:diameter+'px'}">•••</span>
+          <span aria-hidden="true" :style="{ backgroundColor: color, color: foreground, width: diameter + 'px', height: diameter + 'px' }">•••</span>
           <button type="button" @click="color = defaults.color; diameter = defaults.size">恢复默认外观</button>
         </fieldset>
         <small>更改自动保存在本机。自定义 UA 会明文写入网盘配置，请勿填写私密信息。</small>
@@ -408,7 +416,7 @@ defineExpose({ openWindow, showTools, refreshHomeBookmarks });
 <style scoped>
 .dot-settings { display:flex; align-items:center; flex-wrap:wrap; gap:12px; min-width:0; border:1px solid var(--border); border-radius:var(--radius); padding:12px; }
 .dot-settings input { width:100%; max-width:150px; min-height:36px; padding:2px; }
-.dot-settings span { display:grid; place-items:center; border-radius:50%; color:white; text-shadow:0 1px 3px black; }
+.dot-settings span { display:grid; place-items:center; border-radius:50%; box-shadow:0 1px 3px #0003; }
 h1, .address-bar, .visit { display: flex; align-items: center; gap: 8px; }
 h1 svg { color: var(--primary); }
 .browser-ua { display: flex; align-items: center; gap: 12px; }

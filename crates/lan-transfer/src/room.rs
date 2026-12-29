@@ -209,7 +209,14 @@ pub(super) async fn download_file(State(r): State<Receiver>, ConnectInfo(src): C
         (header::CONTENT_DISPOSITION, format!("attachment; filename*=UTF-8''{name}")),
         (header::CONTENT_LENGTH, record.bytes.to_string()),
         (header::CACHE_CONTROL, "no-store".to_owned()),
-    ], Body::from_stream(ReaderStream::new(file))).into_response())
+    ], Body::from_stream({
+        use futures_util::StreamExt;
+        ReaderStream::new(file).inspect(move |chunk| {
+            if let Ok(data) = chunk {
+                r.traffic.fetch_add(data.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            }
+        }).take_until(async move { let _ = r.stop.clone().wait_for(|v| *v).await; })
+    })).into_response())
 }
 
 pub(super) async fn cast_page(State(r): State<Receiver>, ConnectInfo(src): ConnectInfo<SocketAddr>, h: HeaderMap) -> Result<Response, HttpError> {

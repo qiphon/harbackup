@@ -100,3 +100,19 @@ it('loads manual bookmark titles without browser credentials or redirects, bound
   await expect(invoke('bookmark_title',{address:'https://user:secret@example.org/'})).rejects.toBeTruthy()
   expect(session.fetch).toHaveBeenCalledTimes(4)
 })
+
+it('uses a readable floating button and exits full-screen before navigating back',async()=>{
+  const {dotForeground,videoControl}=tools()
+  expect(dotForeground('#ffffff')).toBe('#000000')
+  expect(dotForeground('#105442')).toBe('#FFFFFF')
+  let full=false
+  const player={enter:vi.fn(()=>full=true),exit:vi.fn(()=>{const result=full; full=false; return result})}
+  const browser={runJavaScript:async script=>String(runInNewContext(script,{window:{__autoBackupVideo:player}}))}
+  expect(await videoControl(browser,false)).toBe(false)
+  expect(await videoControl(browser,true)).toBe(true)
+  expect(full).toBe(true)
+  expect(await videoControl(browser,false)).toBe(true)
+  expect(full).toBe(false)
+  expect(player.enter).toHaveBeenCalledOnce()
+  expect(await videoControl({runJavaScript:async()=>{throw Error()}},false)).toBe(false)
+})

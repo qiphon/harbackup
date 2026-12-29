@@ -1,6 +1,8 @@
 import { createDownloads } from './bt.mjs'
 import { bookmarkTitle } from './browser.mjs'
 import { browserAddress } from '../src/bookmarkStore.ts'
+import { createCamera } from './lan-camera.mjs'
+import { directory, withDirectory, NetdiskError } from './backupDirectory.mjs'
 import { createUploader } from './backupUpload.mjs'
 import { backupName, revisionKey } from './versions.mjs'
 import { beginTransfer, clearTransfers, transfers } from './transfers.mjs'
@@ -8,6 +10,7 @@ import { createCloudTargets } from './cloud.mjs'
 import { createUpdates } from './update.mjs'
 import { createLan } from './lan.mjs'
 import { clearLog, readLog, writeLog } from './log.mjs'
+import { backgroundTasks, createManualBackup } from './manualBackup.mjs'
 import { createScheduler } from './scheduler.mjs'
 import { validatePreferences } from '../src/browserPreferences.ts'
 import { parseEndpoint, parsePairCode } from '../src/lanPairing.ts'
@@ -26,11 +29,6 @@ const validSegment = part => part && part!=='.' && part!=='..' && !/[\\/\x00-\x1
 function home(value) {
   if (typeof value!=='string' || /[\s\\]/.test(value) || new TextEncoder().encode(value).length>4096) throw '首页地址无效'
   try { return browserAddress(link(value),4096) } catch { throw '首页地址无效' }
-}
-function directory(folder) {
-  folder=folder?.trim()
-  if (!folder || /[\\/:*?"<>|\x00-\x1f]/.test(folder) || /^\.+$/.test(folder)) throw '应用目录名无效'
-  return '/apps/' + folder
 }
 function link(url) {
   const parsed = new URL(url)
@@ -85,7 +83,9 @@ export function createCommands(native, storage = globalThis.localStorage) {
   const cloud = createCloudTargets(native, storage, () => account, upload)
   const downloads = createDownloads(native,storage)
   const updates = createUpdates(native)
-  const scheduler = createScheduler(native, storage, invoke, cloud.sync)
+  const background = backgroundTasks(native)
+  const scheduler = createScheduler(native, storage, invoke, cloud.sync, background)
+  const manual = createManualBackup(invoke,background,()=>generation)
   let loading, refresh, authError = null
   let writes = Promise.resolve()
   const pauseCode = '设备授权码已过期，请重新获取。'
@@ -173,8 +173,12 @@ export function createCommands(native, storage = globalThis.localStorage) {
     if ((data.errno || data.error_code) && [data.errmsg,data.error_msg,data.error_description,data.error]
         .some(msg=>typeof msg==='string' && /uploadid/i.test(msg) && /expired|invalid|not found|过期|无效|不存在/i.test(msg)))
       throw '上传会话已过期'
-    if (data.errno || data.error_code || data.error && !['authorization_pending','slow_down'].includes(data.error))
-      throw '百度网盘请求失败 ' + (data.errno || data.error_code || data.error)
+    const code = data.errno || data.error_code
+    if (code) {
+      if (!Number.isSafeInteger(code)) throw '网盘返回的错误代码无效。'
+      throw new NetdiskError(code)
+    }
+    if (data.error && !['authorization_pending','slow_down'].includes(data.error)) throw '百度网盘请求失败 ' + data.error
     return data
   }
   async function disk(endpoint, params, options) {
@@ -186,11 +190,20 @@ export function createCommands(native, storage = globalThis.localStorage) {
     if (generation !== rev) throw '账号已切换'
     return result
   }
-  async function list(dir, start=0) {
+  async function list(dir, start=0, forUpload=false, guard) {
     if (typeof dir!=='string' || !dir.startsWith('/') ||
         (dir!=='/' && !dir.slice(1).split('/').every(validSegment)) ||
         !Number.isSafeInteger(start) || start<0) throw '网盘目录或分页位置无效'
-    const data = await disk(api+'file',{method:'list',dir,start,limit:100,order:'time',desc:1})
+    const rev=generation
+    const send = async (...args) => {
+      await guard?.()
+      if (generation!==rev) throw '账号已切换'
+      return disk(...args)
+    }
+    const page = () => send(api+'file',{method:'list',dir,start,limit:100,order:'time',desc:1})
+    const data = forUpload && start===0 ? await withDirectory(send,dir,page) : await page()
+    if (generation!==rev) throw '账号已切换'
+    if (!Array.isArray(data.list)) throw '无法核对网盘目录，请重试。'
     const items = []
     for (const f of data.list) {
       const name=f.server_filename??f.path?.split('/').pop()
@@ -224,16 +237,18 @@ export function createCommands(native, storage = globalThis.localStorage) {
     return {url:url.href,name:item.name,size:item.size,checksum:/^[a-f\d]{32}$/i.test(md5)?md5.toLowerCase():undefined}
   }
   const name = () => storage.getItem('lan.name') || '鸿蒙设备'
-  const lan = createLan(native, storage, devices, name)
+  const camera = createCamera(native)
+  const lan = createLan(native, storage, devices, name, background)
   return invoke
   async function invoke(command,a={},guard) {
     if (command.startsWith('baidu_') || command.startsWith('drive_') ||
-        ['cloud_targets','media_backup','local_profile','upload_backup_file','backup_configuration',
+        ['cloud_targets','media_backup','local_profile','upload_backup_batch','upload_backup_file','backup_configuration',
           'list_file_backups','download_backup_file','read_cloud_config'].includes(command)) {
       loading ??= native('credentials',{}).then(text=>{account=JSON.parse(text)}).catch(error=>{loading=undefined;throw error})
       await loading
     }
     if (command==='upload_backup_file' || command==='backup_configuration') await renew()
+    if (command.startsWith('camera_')) return camera(command,a)
     if (lan.handles(command)) return lan.invoke(command, a, guard)
     switch(command) {
       case 'cloud_targets': return cloud.manage(a.request)
@@ -325,7 +340,7 @@ export function createCommands(native, storage = globalThis.localStorage) {
       }
       case 'drive_list': return list(a.directory,a.offset)
       case 'list_file_backups': {
-        const {items,more}=await list(directory(a.folder),a.offset)
+        const {items,more}=await list(directory(a.folder),a.offset,a.forUpload===true,guard)
         const visible=items.filter(f=>!f.folder && !f.archivedName)
         const entries=visible.filter(f=>/^autobackup-(file|config)-/.test(f.name))
           .map(f=>({...f,config:configName.test(f.name),name:originalName(f.name)}))
@@ -428,6 +443,10 @@ export function createCommands(native, storage = globalThis.localStorage) {
         if (new TextEncoder().encode(text).length>maxConfigBytes) throw '配置超过 4 MiB'
         return upload(path,{text})
       }
+      case 'upload_backup_batch':
+        directory(a.folder)
+        return manual.run(a)
+      case 'stop_manual_backup': return manual.stop(a.id)
       case 'upload_backup_file': {
         if (!a.name || /[\\/]/.test(a.name)) throw '文件名无效'
         const rev=generation
@@ -453,6 +472,7 @@ export function createCommands(native, storage = globalThis.localStorage) {
       case 'supports_file_backup': return true
       case 'select_backup_sources': return native('pick',a)
       case 'media_backup':
+        if (a.mode !== 'off') directory(a.folder)
         return scheduler.configure(a)
       case 'backup_permissions': case 'browser_bookmarks': return null
       case 'lan_scan_pair': {

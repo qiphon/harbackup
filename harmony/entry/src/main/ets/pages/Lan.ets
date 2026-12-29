@@ -39,6 +39,7 @@ export class Lan {
   private controller: webview.WebviewController;
   private ip: string = '';
   private server?: worker.ThreadWorker;
+  private receiving: Set<string> = new Set();
   private jobs: Map<number, Pending> = new Map();
   private seq: number = 0;
   private udp?: socket.UDPSocket;
@@ -49,10 +50,23 @@ export class Lan {
   private idle: Map<string, number> = new Map();
   private pending: number = 0;
   private epoch: number = 0;
+  private cleanup: Promise<void>;
 
   constructor(controller: webview.WebviewController, context: common.UIAbilityContext) {
     this.context = context;
     this.controller = controller;
+    this.cleanup = this.removeOrphans().catch(() => {});
+  }
+
+  // Staged shares are bound to the previous process and cannot be resumed.
+  // Completed receipts live in filesDir, outside this cache.
+  private async removeOrphans(): Promise<void> {
+    const files = await fs.listFile(this.context.cacheDir);
+    for (const name of files) {
+      if (/^lan-[a-f0-9]{32}$/.test(name)) {
+        await fs.unlink(this.context.cacheDir + '/' + name).catch(() => {});
+      }
+    }
   }
 
   private emit(kind: string, id: string, ip: string, data: string): void {
@@ -148,6 +162,10 @@ export class Lan {
   private release(server: worker.ThreadWorker, exited: boolean = false): void {
     if (this.server !== server) return;
     this.server = undefined;
+    // A crashed worker cannot emit its final socket close events. Release
+    // only its in-progress receive tasks, leaving other backup owners alone.
+    this.receiving.forEach((id: string) => this.emit('closed', id, this.ip, ''));
+    this.receiving.clear();
     this.jobs.forEach((job: Pending) => job.reject(new Error('stopped')));
     this.jobs.clear();
     if (!exited) {
@@ -223,6 +241,7 @@ export class Lan {
 
   private async start(ip: string, code: string, name: string): Promise<LocalAddress> {
     const epoch = this.epoch;
+    await this.cleanup;
     if (!(await this.adapters()).some((a: Adapter) => a.ip === ip) ||
       this.ip || this.server || epoch !== this.epoch) throw new Error('network');
     const server = new worker.ThreadWorker('entry/ets/workers/LanServer.ets');
@@ -232,6 +251,8 @@ export class Lan {
       const reply = msg.data as LanReply;
       const e = reply.event;
       if (e) {
+        if (e.kind === 'receiving') this.receiving.add(e.id);
+        if (e.kind === 'closed') this.receiving.delete(e.id);
         if (!this.ip || (e.kind === 'incoming' && this.pending + e.data.length > 16777216)) this.drop(e.id);
         else this.emit(e.kind, e.id, e.ip, e.data);
         return;

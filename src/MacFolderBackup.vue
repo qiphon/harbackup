@@ -77,7 +77,7 @@ onUnmounted(() => {
     <div v-if="plan?.root" class="paths">
       <div>本机 · {{ plan.root }}</div>
       <div>网盘 · {{ plan.destination }}</div>
-      <small>文件集中保存在网盘应用目录，修改后保留新版本。删除本机文件不会删除网盘副本。</small>
+      <small>文件集中保存在所选网盘目录，修改后保留新版本。删除本机文件不会删除网盘副本。</small>
     </div>
     <button type="button" :disabled="!!action || pausing" :class="{primary: !plan?.root}" @click="perform('pick')">
       <Folder :size="17" aria-hidden="true" />{{ plan?.root ? "更换文件夹" : "选择文件夹" }}

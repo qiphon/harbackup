@@ -6,10 +6,15 @@ import { createApp } from "vue";
 import { onBackButtonPress } from "@tauri-apps/api/app";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import App from "./App.vue";
+import EdgeWindow from "./EdgeWindow.vue";
 import ScreenCast from "./ScreenCast.vue";
 
-const viewer = "__TAURI_INTERNALS__" in window && getCurrentWindow().label.startsWith("cast-viewer-");
-if (viewer) {
+const label = "__TAURI_INTERNALS__" in window ? getCurrentWindow().label : "";
+const viewer = label.startsWith("cast-viewer-");
+const edge = label === "input-edge";
+if (edge) {
+  createApp(EdgeWindow).mount("#app");
+} else if (viewer) {
   createApp(ScreenCast, { standalone: true, peers: [] }).mount("#app");
 } else {
   record("startup");
@@ -30,8 +35,8 @@ if (viewer) {
   createApp(App).mount("#app");
 }
 
-if (!viewer && /Android TV|GoogleTV|SmartTV/i.test(navigator.userAgent)) enableTvNavigation();
-if (!viewer && "__TAURI_INTERNALS__" in window) {
+if (!edge && !viewer && /Android TV|GoogleTV|SmartTV/i.test(navigator.userAgent)) enableTvNavigation();
+if (!edge && !viewer && "__TAURI_INTERNALS__" in window) {
   void invoke<boolean>("television_mode").catch(() => false).then(tv => {
     if (tv) enableTvNavigation();
   });

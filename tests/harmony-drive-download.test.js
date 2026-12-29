@@ -145,3 +145,23 @@ it('uses a single stream without a checksum even for large files',async()=>{
   expect(session.fetch).toHaveBeenCalledOnce()
   expect(session.fetch.mock.calls[0][0].headers.range).toBeUndefined()
 })
+
+it('preserves explicit directory errors on XPan 4xx responses without treating HTTP status alone as absence',async()=>{
+  const file=readFileSync(pages+'Index.ets','utf8')
+  const code=file.slice(file.indexOf('  private async request('),file.indexOf('  private async perform('))
+  const output=ts.transpileModule('class Bridge {'+code+'}\nnew Bridge()',{
+    compilerOptions:{target:ts.ScriptTarget.ES2022}
+  }).outputText
+  const request=vi.fn()
+  const http={createHttp:()=>({request,destroy:vi.fn()}),RequestMethod:{},HttpDataType:{}}
+  const bridge=runInNewContext(output,{http})
+  const url='https://pan.baidu.com/rest/2.0/xpan/file?method=list'
+  request.mockResolvedValueOnce({responseCode:404,result:'{"errno":-9}'})
+  expect(await bridge.request({url})).toBe('{"errno":-9}')
+  request.mockResolvedValueOnce({responseCode:409,result:'{"error_code":31061}'})
+  expect(await bridge.request({url})).toBe('{"error_code":31061}')
+  for (const [responseCode,result] of [[404,'{}'],[403,'{"errno":-9}'],[400,'{"errno":-6}'],[500,'{"errno":-9}']]) {
+    request.mockResolvedValueOnce({responseCode,result})
+    await expect(bridge.request({url})).rejects.toThrow('http')
+  }
+})

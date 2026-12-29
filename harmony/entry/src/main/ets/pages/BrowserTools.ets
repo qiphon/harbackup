@@ -45,3 +45,18 @@ export async function menuRequest(local: webview.WebviewController, action: stri
   const json = result.startsWith('"') ? JSON.parse(result) as string : result;
   return JSON.parse(json) as MenuReply;
 }
+
+// Only fixed actions are evaluated in the private browser. No local data is sent.
+export async function videoControl(browser: webview.WebviewController, toggle: boolean): Promise<boolean> {
+  try {
+    const script = toggle ?
+      'Boolean(window.__autoBackupVideo?.exit() || window.__autoBackupVideo?.enter())' :
+      'Boolean(window.__autoBackupVideo?.exit())';
+    return await browser.runJavaScript(script) === 'true';
+  } catch { return false; }
+}
+
+export function dotForeground(color: string): string {
+  const rgb = Number.parseInt(color.slice(1), 16);
+  return (rgb >> 16) * 299 + ((rgb >> 8) & 255) * 587 + (rgb & 255) * 114 > 145000 ? '#000000' : '#FFFFFF';
+}

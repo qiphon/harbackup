@@ -9,7 +9,6 @@ import android.os.ParcelFileDescriptor
 import app.tauri.annotation.InvokeArg
 import app.tauri.plugin.JSObject
 import java.io.File
-import java.security.MessageDigest
 
 @InvokeArg
 class UpdateArgs {
@@ -33,7 +32,8 @@ internal class UpdateDownload(private val context: Context) {
     val apk = File(context.cacheDir, "updates/verified.apk")
 
     fun enqueue(args: UpdateArgs) {
-        require(ActionArchive.accepts(args.url) || args.url.startsWith("https://github.com/qiphon/autobackup/releases/download/"))
+        if (ActionArchive.accepts(args.url)) require(args.size in 4L..536870912L)
+        else require(args.url.startsWith("https://github.com/qiphon/autobackup/releases/download/"))
         require(args.digest.matches(Regex("[a-fA-F0-9]{64}")) && args.size > 0)
         if ((id >= 0 || workerId != null) && status().optString("phase") != "failed") return
         val request = OneTimeWorkRequest.Builder(UpdateParts::class.java)
@@ -152,38 +152,12 @@ internal class UpdateDownload(private val context: Context) {
     fun verify() {
         check(status().optString("phase") == "ready")
         val size = prefs.getLong("size", 0)
-        val digest = MessageDigest.getInstance("SHA-256")
-        val directory = requireNotNull(apk.parentFile)
-        directory.mkdirs()
-        val temp = File.createTempFile("update-", ".tmp", directory)
-        try {
-            val stream = workerId?.let { uuid ->
-                java.io.SequenceInputStream(java.util.Collections.enumeration(parts(uuid).map { it.inputStream() }))
-            } ?: ParcelFileDescriptor.AutoCloseInputStream(manager.openDownloadedFile(id))
-            stream.use { input ->
-                temp.outputStream().use { output ->
-                    val buffer = ByteArray(128 * 1024)
-                    var count = 0L
-                    while (true) {
-                        val n = input.read(buffer)
-                        if (n < 0) break
-                        count += n
-                        check(count <= size)
-                        digest.update(buffer, 0, n)
-                        output.write(buffer, 0, n)
-                    }
-                    check(count == size)
-                }
-            }
-            val hash = digest.digest().joinToString("") { "%02x".format(it) }
-            check(hash.equals(prefs.getString("digest", ""), ignoreCase = true))
-            if (ActionArchive.accepts(prefs.getString("url", "").orEmpty())) {
-                ActionArchive.unpack(temp, apk)
-            } else {
-                check(temp.renameTo(apk))
-            }
-        } finally {
-            temp.delete()
-        }
+        val digest = prefs.getString("digest", "").orEmpty()
+        val url = prefs.getString("url", "").orEmpty()
+        requireNotNull(apk.parentFile).mkdirs()
+        val stream = workerId?.let { uuid ->
+            java.io.SequenceInputStream(java.util.Collections.enumeration(parts(uuid).map { it.inputStream() }))
+        } ?: ParcelFileDescriptor.AutoCloseInputStream(manager.openDownloadedFile(id))
+        stream.use { stageUpdate(it, apk, url, size, digest) }
     }
 }
