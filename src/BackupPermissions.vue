@@ -6,9 +6,18 @@ import { ArrowUpRight, Folder, Image, ShieldCheck, Settings, BatteryCharging, Be
 
 const props = defineProps<{
   pickerAccess?: boolean;
-  selection?: { mediaCount?: number; treeName?: string; warning?: string };
+  selection?: { mode?: string; mediaCount?: number; treeName?: string; warning?: string };
 }>();
 const emit = defineEmits<{ manage: [source: "media" | "folder"]; connect: [] }>();
+
+const albumNames: Record<string, string> = { images: "所有图片", videos: "所有视频", both: "所有图片和视频" };
+const albumLabel = computed(() => {
+  const mode = props.selection?.mode;
+  const count = props.selection?.mediaCount;
+  const selected = count ? "已选 " + count + " 项" : "";
+  const live = mode && Object.prototype.hasOwnProperty.call(albumNames, mode) ? albumNames[mode] : "";
+  return [selected, live].filter(Boolean).join(" · ") || "未选择";
+});
 
 type MediaStatus = "prompt" | "denied" | "limited" | "granted" | "restricted";
 type BackgroundStatus = "available" | "disabled" | "restricted" | "system_managed";
@@ -94,13 +103,13 @@ onUnmounted(() => {
 <template>
   <FeaturePanel v-if="pickerAccess" class="permissions" name="permissions" :icon="ShieldCheck" label="备份权限"
     :pinned="!!selection?.warning" hint="查看已选相册项目和文件夹" collapsed>
-    <p>通过系统选择器授权。手动上传只读取本次选择，自动备份只检查下列范围。</p>
+    <p>手动上传只读取本次选择。相册整库备份需要系统授权，自动备份只检查下列范围。</p>
     <template v-if="selection">
       <div class="permission-row">
         <Image :size="18" aria-hidden="true" />
         <div>
           <strong>照片与视频</strong>
-          <p>{{ selection.mediaCount ? "已选 " + selection.mediaCount + " 项" : "未选择" }}</p>
+          <p>{{ albumLabel }}</p>
         </div>
         <button type="button" @click="emit('manage', 'media')">管理相册</button>
       </div>
@@ -115,7 +124,7 @@ onUnmounted(() => {
       <p v-if="selection.warning" role="alert">{{ selection.warning }}</p>
     </template>
     <button v-else type="button" class="secondary" @click="emit('connect')">连接网盘后选择备份范围</button>
-    <p class="permission-hint">前台每小时检查一次。传输开始后会申请在后台继续，运行时长由系统决定。</p>
+    <p class="permission-hint">后台检查约每小时一次，实际时间由系统调度。关闭整库备份后仍可使用手选项目和文件夹。</p>
   </FeaturePanel>
   <FeaturePanel v-else-if="state" class="permissions" name="permissions" :icon="ShieldCheck" label="备份权限"
     :pinned="working || !!error" hint="管理媒体访问和后台运行权限">

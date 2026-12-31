@@ -1,3 +1,4 @@
+import { updateManager } from '@kit.AppGalleryKit';
 import { bundleManager, common } from '@kit.AbilityKit';
 import { rcp } from '@kit.RemoteCommunicationKit';
 import { picker, fileIo as fs, hash } from '@kit.CoreFileKit';
@@ -31,6 +32,20 @@ class Progress {
 }
 
 export class Updates {
+  async storeUpdate(): Promise<string> {
+    try {
+      const info = await updateManager.checkAppUpdate(this.context);
+      if (info.updateAvailable !== updateManager.UpdateAvailableCode.LATER_VERSION_EXIST) {
+        return '应用市场暂无可用更新。';
+      }
+      const result = await updateManager.showUpdateDialog(this.context);
+      if (result === updateManager.ShowUpdateResultCode.SHOW_DIALOG_SUCCESS) {
+        return '请在系统升级窗口中确认更新。';
+      }
+    } catch { /* Sideloaded builds may not have an AppGallery listing. */ }
+    return '无法从应用市场升级，请检查应用是否已上架、签名和网络。';
+  }
+
   progress: Progress = new Progress();
   private session?: rcp.Session;
   private context: common.UIAbilityContext;

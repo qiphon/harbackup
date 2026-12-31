@@ -5,6 +5,7 @@ import FeaturePanel from "./FeaturePanel.vue";
 import Drive from "./Drive.vue";
 import DriveThumbnail from "./DriveThumbnail.vue";
 import { isPhoto } from "./photo";
+import { previewKind } from "./drivePreview";
 import CloudTargets from "./CloudTargets.vue";
 import { invoke } from "./diagnostics";
 import MacFolderBackup from "./MacFolderBackup.vue";
@@ -23,7 +24,7 @@ type BackupPage = { files: Backup[]; names?: string[]; has_more: boolean };
 const props = defineProps<{ folder: string; macFolders?: boolean }>();
 const macBusy = ref(false);
 const android = ref(false);
-type Schedule = { mediaCount?: number; allowMobile?: boolean; mode: string; message: string; warning?: string; running?: boolean; treeName?: string; lastCheck?: number; lastUpload?: number };
+type Schedule = { notifications?: boolean; registration?: string; pending?: number; mediaCount?: number; allowMobile?: boolean; mode: string; message: string; warning?: string; running?: boolean; treeName?: string; lastCheck?: number; lastUpload?: number };
 const schedule = ref<Schedule>({ mode: "off", message: "" });
 const automaticPanel = ref<InstanceType<typeof FeaturePanel>>();
 const mediaChoice = ref<HTMLInputElement>();
@@ -43,6 +44,13 @@ function timestamp(value?: number) {
 const changing = ref(false);
 const scheduleError = ref("");
 const pendingMode = ref(localStorage.getItem("autobackup.pending-mode"));
+const albumNames: Record<string, string> = { images: "所有图片", videos: "所有视频", both: "所有图片和视频" };
+const pendingAlbum = computed(() => harmony && pendingMode.value && Object.prototype.hasOwnProperty.call(albumNames, pendingMode.value)
+  ? albumNames[pendingMode.value] : "");
+function clearPending() {
+  pendingMode.value = null;
+  localStorage.removeItem("autobackup.pending-mode");
+}
 let timer: ReturnType<typeof setInterval> | undefined;
 let request = 0;
 async function configure(mode?: string) {
@@ -55,10 +63,8 @@ async function configure(mode?: string) {
       schedule.value = result;
       if (mode !== undefined) {
         scheduleError.value = "";
-        if (mode !== "allowMobile" && mode !== "wifiOnly" && mode !== "stopOnce" && mode !== "destination") {
-          pendingMode.value = null;
-          localStorage.removeItem("autobackup.pending-mode");
-        }
+        if (harmony ? Object.prototype.hasOwnProperty.call(albumNames, mode) || mode === "off" || mode === "mediaOff" :
+          !["allowMobile", "wifiOnly", "stopOnce", "destination"].includes(mode)) clearPending();
       }
     }
   } catch (e) {
@@ -95,11 +101,14 @@ const choices = [
 const excluded = ref(new Set<number>());
 const chosen = computed(() => selected.value.filter(item => !excluded.value.has(item.index)));
 const limit = ref(50);
-function toggleAuto(mode: string, checked: boolean) {
+async function toggleAuto(mode: string, event: Event) {
+  const input = event.target as HTMLInputElement;
+  const checked = input.checked;
   const other = mode === "images" ? "videos" : "images";
   const keep = schedule.value.mode === "both" || schedule.value.mode === other;
   const next = checked ? (keep ? "both" : mode) : (keep ? other : "off");
-  void configure(next === "off" && schedule.value.treeName ? "mediaOff" : next);
+  await configure(next === "off" && (harmony || schedule.value.treeName) ? "mediaOff" : next);
+  input.checked = schedule.value.mode === mode || schedule.value.mode === "both";
 }
 const selected = ref<Source[]>([]);
 const files = ref<Backup[]>([]);
@@ -131,9 +140,10 @@ const category = ref("");
 function kind(name: string) {
   if (name.startsWith("autobackup-config-") && name.endsWith(".json")) return "配置";
   if (/\.(jpg|jpeg|png|gif|webp|heic|heif|avif|bmp|dng|tiff?)$/i.test(name)) return "图片";
-  if (/\.(mp4|mov|m4v|3gp|avi|mkv|webm|flv|wmv|mpeg)$/i.test(name)) return "视频";
-  if (/\.(mp3|aac|wav|flac|ogg|m4a)$/i.test(name)) return "音频";
-  if (/\.(pdf|docx?|xlsx?|pptx?|txt|md|csv)$/i.test(name)) return "文档";
+  const preview = previewKind(name);
+  if (preview === "video" || /\.(avi|flv|wmv|mpeg)$/i.test(name)) return "视频";
+  if (preview === "audio") return "音频";
+  if (preview === "text" || /\.(pdf|docx?|xlsx?|pptx?)$/i.test(name)) return "文档";
   return "其他";
 }
 const historyName = ref("");
@@ -415,20 +425,25 @@ function download(file: Backup) {
         </div>
       </FeaturePanel>
       <FeaturePanel ref="automaticPanel" name="automatic" label="自动备份" :icon="RefreshCw" hint="备份范围、上传网络与检查记录"
-        :note="schedule.mode !== 'off' || schedule.treeName || schedule.mediaCount ? '已开启' : '未开启'" :pinned="!!scheduleError" collapsed>
+        :note="schedule.mode !== 'off' || schedule.treeName || schedule.mediaCount ? '已开启' : '未开启'" :pinned="!!scheduleError || !!pendingAlbum" collapsed>
         <div class="automatic">
+          <template v-if="pendingAlbum && pendingMode">
+            <p role="status">导入的配置包含{{ pendingAlbum }}。确认后将自动备份系统允许访问的现有和新增内容。</p>
+            <button type="button" class="primary" :disabled="changing" @click="configure(pendingMode)">确认并开启相册备份</button>
+            <button type="button" class="secondary" :disabled="changing" @click="clearPending">不恢复相册备份</button>
+          </template>
           <fieldset class="choices" :disabled="changing">
-            <legend>{{ harmony ? "前台自动备份 · 每小时检查" : "后台自动备份 · 每小时检查" }}</legend>
-            <small v-if="harmony">首次选择后立即检查。已开始的任务会尝试在后台继续传输。若设备不支持保留文件夹授权，重启后请重新选择。</small>
+            <legend>{{ harmony ? "自动备份范围" : "后台自动备份 · 每小时检查" }}</legend>
+            <small v-if="harmony">开启后立即检查。系统约每小时调度一次，省电策略和网络状态可能推迟检查。无法保留授权的文件夹需在重启后重新选择。</small>
             <label v-if="harmony">
               <input ref="mediaChoice" type="checkbox" value="media" :checked="!!schedule.mediaCount"
                 @change="changeSource($event, true)" />
               相册中选定的照片和视频
             </label>
-            <small v-if="harmony">仅备份你选择的相册项目。新增照片或视频需要重新选择。</small>
-            <label v-for="[mode,title] in (harmony ? [] : choices.slice(2))" :key="mode">
+            <small v-if="harmony">手选项目只包含本次选择。开启所有图片或视频后，还会自动备份授权范围内现有和新增的相册内容。</small>
+            <label v-for="[mode] in choices.slice(2)" :key="mode">
               <input type="checkbox" :value="mode" :checked="schedule.mode === mode || schedule.mode === 'both'"
-                @change="toggleAuto(mode, ($event.target as HTMLInputElement).checked)" />{{ title }}
+                @change="toggleAuto(mode, $event)" />{{ albumNames[mode] }}
             </label>
             <label>
               <input ref="folderChoice" type="checkbox" value="tree" :checked="!!schedule.treeName"
@@ -447,7 +462,11 @@ function download(file: Backup) {
             允许使用移动网络自动上传
           </label>
           <small>{{ schedule.allowMobile ? "自动备份可能消耗移动流量。" : "仅在 Wi-Fi 下自动备份，手动上传不受限制。" }}</small>
-          <button v-if="harmony && (schedule.treeName || schedule.mediaCount)" type="button" class="secondary"
+          <small v-if="schedule.registration" role="alert">{{ schedule.registration }}</small>
+          <button v-if="harmony && schedule.notifications === false" type="button" class="secondary"
+            :disabled="changing" @click="configure('notifications')">开启自动备份进度通知</button>
+          <small v-if="harmony && schedule.pending">待处理 {{ schedule.pending }} 项，重新启动后优先继续。</small>
+          <button v-if="harmony && (schedule.treeName || schedule.mediaCount || schedule.mode !== 'off')" type="button" class="secondary"
             :disabled="changing || schedule.running" @click="configure('check')">立即检查</button>
           <button v-if="!harmony && pendingMode && scheduleError" class="secondary" type="button"
             :disabled="changing" @click="configure(pendingMode)">重试恢复后台备份</button>
@@ -524,7 +543,7 @@ function download(file: Backup) {
             </div>
             <button v-if="android" class="secondary" type="button" :disabled="Boolean(active)"
               :aria-label="`下载 ${file.name}`" @click="download(file)">下载</button>
-            <button v-if="isPhoto(file.name)" type="button" class="secondary" :disabled="!!active"
+            <button v-if="previewKind(file.name) !== 'file'" type="button" class="secondary" :disabled="!!active"
               :aria-label="`预览 ${file.name}`" @click="gallery = {directory:'/apps/' + folder.trim(), files:visibleFiles, id:file.id}">预览</button>
           </li>
         </ul>
@@ -538,6 +557,7 @@ function download(file: Backup) {
 <style scoped>
 .choices, .folders { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(126px,100%),1fr)); gap: 8px; }
 .choices legend { padding: 0 0 10px; }
+.automatic .choices small { grid-column: 1 / -1; }
 .choices label, .file-choice, .all { display: flex; align-items: center; min-height: 46px; gap: 8px; cursor: pointer; }
 .choices label { border: 1px solid var(--input); padding: 8px 10px; border-radius: var(--radius); background: var(--card); }
 .choices label:has(:checked) { background: var(--accent); color: var(--accent-foreground); border-color: var(--primary); }

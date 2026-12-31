@@ -196,7 +196,20 @@ function refreshHomeBookmarks() {
   editing.value = removing.value = "";
   loadBookmarks();
 }
+const folderBusy = ref(false);
+const autoSave = ref(false);
+async function configureDownloads(mode: "choose" | "clear" | "status") {
+  if (folderBusy.value) return;
+  folderBusy.value = true;
+  actionError.value = "";
+  try {
+    autoSave.value = !!await invoke<boolean>("browser_download_folder", { mode });
+  } catch {
+    if (mode !== "status") actionError.value = "无法设置下载目录，请检查文件授权。";
+  } finally { folderBusy.value = false; }
+}
 onMounted(() => {
+  if (harmony) void configureDownloads("status");
   window.addEventListener("harmony-bookmarks-changed", refreshHomeBookmarks);
   window.addEventListener("bookmarks-restored", reloadPreferences);
   window.addEventListener("homepage-changed", loadHomepage);
@@ -219,7 +232,8 @@ onUnmounted(() => {
 async function openFolder() {
   error.value = "";
   try {
-    await invoke("open_download_folder");
+    const opened = await invoke<boolean>("open_download_folder");
+    if (opened === false) actionError.value = "系统无法预览该文件，请在文件管理中打开。";
   } catch (problem) {
     error.value = String(problem);
   }
@@ -385,11 +399,16 @@ defineExpose({ openWindow, showTools, refreshHomeBookmarks });
           :disabled="saving" @import-bookmarks="importBookmarks" />
       </FeaturePanel>
       <FeaturePanel class="download-section" name="downloads" label="网页下载" :icon="Download"
-        :note="downloadNote" :hint="harmony ? '查看下载进度、中断与重试' : '查看下载进度、重试和打开目录'" collapsed>
-        <button v-if="!harmony" type="button" class="secondary" @click="openFolder">打开下载目录</button>
+        :note="downloadNote" hint="查看下载进度、中断、重试和打开目录" collapsed>
+        <div class="home-actions">
+          <button type="button" class="secondary" @click="openFolder">打开下载目录</button>
+          <button v-if="harmony" type="button" class="secondary" :disabled="folderBusy"
+            @click="configureDownloads(autoSave ? 'clear' : 'choose')">{{ autoSave ? "改为每次询问" : "授权自动保存" }}</button>
+        </div>
+        <small v-if="harmony" role="status">{{ autoSave ? "自动保存到系统授权的下载目录。同名文件会重命名，授权失效时会询问保存位置。" : "下载完成后选择保存位置。关闭网页会结束浏览会话。" }}</small>
         <p v-if="actionError" class="error" role="alert">{{ actionError }}</p>
-        <p v-if="!downloads.length" class="section-description">{{ harmony ? "下载完成后选择保存位置。关闭网页会结束浏览会话。" : "网页下载会自动保存到设备的下载目录。" }}</p>
-        <ul v-else>
+        <p v-if="!downloads.length && !harmony" class="section-description">网页下载会自动保存到设备的下载目录。</p>
+        <ul v-if="downloads.length">
           <li v-for="download in downloads" :key="download.id">
             <strong>{{ download.name }}</strong>
             <span :class="download.status">{{ label(download) }}</span>

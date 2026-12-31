@@ -2,8 +2,12 @@ import { invoke } from "./diagnostics";
 import { readChunk } from "./operationLog";
 
 export type Kind = "photos" | "files";
-export type Item = { id:string; name:string; bytes:number };
-export type Catalog = { revision:number; photos:Item[] | null; files:Item[] | null };
+export type Item = {
+  id:string; name:string; bytes:number; folder?:boolean; video?:boolean; thumbnail?:boolean;
+  persistent?:boolean;
+};
+export type Page = {items:Item[]; next:number|null};
+export type Catalog = { mobile?:boolean; persistent?:boolean; revision:number; photos:Item[] | null; files:Item[] | null };
 
 export async function publishFile(link: string, kind: Kind, file: File, current: () => boolean) {
   const id = await invoke<string>("library_file_start", { link, kind, name:file.name, size:file.size });

@@ -33,6 +33,8 @@ type Snapshot = {
   interfaces?: { name: string; ip: string }[]; network_changed?: boolean;
   known?: Known[];
   auto_paired?: Device[];
+  // A sender-only bridge cannot grant global keyboard or pointer access.
+  input_sender_only?: boolean;
   input_preferences?: InputPreferences;
   keyboard_request?: string | null;
   invitation?: Known & { id: string; auto_pair?: boolean };
@@ -614,10 +616,11 @@ onUnmounted(() => clearInterval(timer));
       </FeaturePanel>
       <!-- Re-pairing can replace the session link between polls, clearing the
            chat selection even though there are still connected devices. -->
-      <LanInput v-if="!harmony && peer && visible && !settingsOpen && !snapshot.network_changed && !snapshot.reconnecting?.includes(peer.link)"
+      <LanInput v-if="!snapshot.input_sender_only && peer && visible && !settingsOpen && !snapshot.network_changed && !snapshot.reconnecting?.includes(peer.link)"
         :key="peer.link" :peer="peer" class="card" />
-      <HarmonyInput v-if="harmony && snapshot.connections.length" ref="inputSharing" :peers="snapshot.connections"
-        :active-link="peer?.link" :visible="visible && !settingsOpen" @input-state="emit('inputState', $event)" @pick="selectPeer" />
+      <HarmonyInput v-if="snapshot.input_sender_only && snapshot.connections.length" ref="inputSharing" :peers="snapshot.connections"
+        :active-link="peer?.link" :visible="visible && !settingsOpen && !snapshot.network_changed"
+        :reconnecting="snapshot.reconnecting" @input-state="emit('inputState', $event)" @pick="selectPeer" />
       <MouseShare v-else-if="snapshot.connections.length" ref="inputSharing" :peers="snapshot.connections"
         :active-link="peer?.link" :visible="visible" :preferences="snapshot.input_preferences"
         :keyboard-request="snapshot.keyboard_request"

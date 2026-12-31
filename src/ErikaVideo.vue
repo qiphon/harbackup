@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import MediaLoading from "./MediaLoading.vue";
+import { localDecoder, serveDecoder } from "./decoder";
 import { record } from "./diagnostics";
 import { onMounted, onBeforeUnmount, ref, watch } from "vue";
 import type { Player } from "@aimessoft/liberika-web";
@@ -13,9 +14,12 @@ const firstFrame = ref(false);
 const phase = ref("正在初始化 liberika…");
 const duration = ref(0);
 const time = ref(props.start);
+defineExpose({ currentTime: time });
 const scrubbing = ref<number>();
 let player: Player | undefined;
 let stopped = false;
+const harmony = String(import.meta.env.HARMONY) === "true";
+const decoder = new AbortController();
 
 let failed = false;
 function reportFailure(error: unknown) {
@@ -62,9 +66,16 @@ onMounted(async () => {
   try {
     const { Player } = await import("@aimessoft/liberika-web");
     if (!canvas.value || stopped || failed) return;
-    const instance = await Player.create({ canvas: canvas.value, renderer: props.software ? "webgl2" : "auto" });
+    const resources = harmony ? await localDecoder(decoder.signal) : undefined;
+    let instance: Player;
+    try {
+      if (stopped || !canvas.value) return;
+      instance = await Player.create({ canvas: canvas.value, renderer: props.software ? "webgl2" : "auto",
+        ...(resources ? {workerURL:resources.workerURL} : {}) });
+    } finally { resources?.release(); }
     if (stopped || failed) return void instance.destroy().catch(() => {});
     player = instance;
+    if (harmony) serveDecoder(instance, props.url, decoder.signal);
     phase.value = "正在读取视频信息…";
     record(props.software ? "erika_software" : "erika", "内核初始化完成");
     player.addEventListener("stats", () => {
@@ -97,6 +108,7 @@ onMounted(async () => {
 });
 onBeforeUnmount(() => {
   stopped = true;
+  decoder.abort();
   void player?.destroy().catch(() => {});
 });
 </script>

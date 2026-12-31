@@ -24,7 +24,12 @@ it("classifies all registered IPC commands except log management itself", () => 
   const handlers = readFileSync("src-tauri/src/lib.rs", "utf8").split("generate_handler![")[1].split("])")[0];
   const names = handlers.split("\n").map(line => line.trim().split("::").pop().replace(/,$/, ""))
     .filter(name => /^\w+$/.test(name) && !["read_system_log", "write_system_log", "clear_system_log"].includes(name));
-  expect([...Object.keys(catalog.commands), ...Object.keys(catalog.monitors)].sort()).toEqual(names.sort());
+  // The HarmonyOS bridge also registers commands not present in the archived Tauri application.
+  const lan = readFileSync("harmony/lan-library.mjs", "utf8");
+  const drive = readFileSync("harmony/commands.mjs", "utf8");
+  const harmony = ["lan_library_page", "lan_library_video", "drive_manage", "drive_text", "store_update", "browser_download_folder", "air_mouse"];
+  for (const command of harmony) expect(command.startsWith("lan_") ? lan : drive).toContain("case '" + command + "':");
+  expect([...Object.keys(catalog.commands), ...Object.keys(catalog.monitors)].sort()).toEqual([...names, ...harmony].sort());
 });
 
 it("pairs concurrent requests with the correct outcome, elapsed time and channel", async () => {

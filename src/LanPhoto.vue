@@ -4,14 +4,14 @@ import { computed, nextTick, onUnmounted, ref, watch } from "vue";
 import { previewable, receivedPhoto } from "./lanPhoto";
 import PhotoPreview from "./PhotoPreview.vue";
 
-const props = defineProps<{ name: string; bytes: number; source?: string | File; compact?: boolean; link?: string }>();
+const props = defineProps<{ name: string; bytes: number; source?: string | File; compact?: boolean; link?: string; thumbnail?:boolean }>();
 const button = ref<HTMLButtonElement>();
 const dialog = ref<HTMLDialogElement>();
 const url = ref("");
 const visible = ref(false);
 const failed = ref(false);
 const opened = ref(false);
-const available = computed(() => !!props.source && previewable(props.name, props.bytes));
+const available = computed(() => !!props.source && (props.thumbnail || previewable(props.name, props.bytes)));
 
 function close() {
   window.removeEventListener("autobackup-back", back, true);
@@ -59,10 +59,15 @@ watch([needed, () => props.source, () => props.name, () => props.link], async ([
     const type = "image/" + (ext === "jpg" ? "jpeg" : ext);
     let image: Blob;
     if (typeof source === "string") {
-      const data = await receivedPhoto(source, () => !stale, link);
+      let jpeg = props.thumbnail;
+      const data = await receivedPhoto(source, () => !stale, link, jpeg).catch(() => {
+        if (stale || !jpeg || !previewable(name,props.bytes)) return;
+        jpeg = false;
+        return receivedPhoto(source, () => !stale, link);
+      });
       if (stale) return;
-      if (!data || data.byteLength !== props.bytes) throw new Error("Incomplete image");
-      image = new Blob([data], { type });
+      if (!data || (!jpeg && data.byteLength !== props.bytes)) throw new Error("Incomplete image");
+      image = new Blob([data], { type:jpeg ? "image/jpeg" : type });
     } else {
       image = source.slice(0, source.size, type);
     }

@@ -2,7 +2,7 @@ import { afterEach, expect, it, vi } from 'vitest'
 import { createCipheriv, createDecipheriv, pbkdf2Sync, randomBytes } from 'node:crypto'
 import { seal, unseal } from '../harmony/profile.mjs'
 import { createCommands } from '../harmony/commands.mjs'
-import { readProfile, history } from '../harmony/profileData.mjs'
+import { readProfile, history, portableProfile, restorePrompt } from '../harmony/profileData.mjs'
 
 const password='测试-configuration-42'
 const magic=Buffer.from('ABPROFILE1')
@@ -42,7 +42,7 @@ function setup() {
   return {map,storage,invoke:createCommands(native,storage)}
 }
 afterEach(()=>vi.unstubAllGlobals())
-it('imports Android bookmarks and expiry with consent, leaves albums off and omits tokens on re-export by default',async()=>{
+it('imports Android bookmarks and expiry with consent, keeps the requested mode pending and omits tokens on re-export by default',async()=>{
   const {map,invoke}=setup()
   map.set('file',androidFile(fixture))
   map.set('browser.bookmarks',JSON.stringify([{url,title:'本机'}]))
@@ -54,7 +54,9 @@ it('imports Android bookmarks and expiry with consent, leaves albums off and omi
   expect(prompt).not.toContain('demo-')
   expect(map.has('login')).toBe(false)
   expect(map.has('lan.name')).toBe(false)
-  expect(await invoke('local_profile',args)).toMatchObject({done:true,hasLogin:true,mode:'off',scopes:['images']})
+  expect(await invoke('local_profile',args)).toMatchObject({done:true,hasLogin:true,mode:'images',scopes:['images']})
+  expect(map.get('backup.schedule.v1')).toBeFalsy()
+  expect(prompt).toContain('所有图片')
   expect(JSON.parse(map.get('login'))).toMatchObject({appKey:'demo-id',expires:1987654321000})
   expect(JSON.parse(map.get('browser.bookmarks'))).toEqual([{url,title:'本机'},fixture.settings.bookmarks[1]])
   expect(map.get('lan.name')).toBe('测试设备')
@@ -91,4 +93,18 @@ it('rejects unsafe bookmarks, unsupported login modes and oversized files before
   expect(()=>readProfile({...fixture,record:{...fixture.record,app:{...fixture.record.app,directory:true}}},true,storage)).toThrow()
   expect(map.size).toBe(0)
   await expect(seal({data:'x'.repeat(262144)},password,true)).rejects.toBeTruthy()
+})
+
+it.each(['images','videos','both'])('exports the active album mode %s but never its grant or local handles', mode=>{
+  const {storage,map}=setup()
+  map.set('backup.schedule.v1',JSON.stringify({mode,libraryId:'private-grant',mediaId:'private-picker'}))
+  const data=portableProfile({appKey:'app',secretKey:'secret'},{folder:'Photos'},storage,'Mobile')
+  expect(data.settings.mode).toBe(mode)
+  expect(JSON.stringify(data)).not.toContain('private-')
+  const imported=readProfile(data,true,storage)
+  expect(imported.mode).toBe(mode)
+  expect(restorePrompt(imported)).toContain('确认并授权')
+  map.clear()
+  imported.apply()
+  expect(map.has('backup.schedule.v1')).toBe(false)
 })

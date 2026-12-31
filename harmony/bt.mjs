@@ -1,4 +1,4 @@
-import { source, transfer, metadata, part, base64, binary, CommitError } from './btProtocol.mjs'
+import { source, transfer, metadata, part, base64, binary, CommitError, DiscoveryError } from './btProtocol.mjs'
 import { sha1 } from '@noble/hashes/legacy'
 import { bytesToHex } from '@noble/hashes/utils'
 import { equalBytes } from '@noble/ciphers/utils'
@@ -95,6 +95,7 @@ export function createDownloads(native, storage) {
       row.state=row.finished?'complete':'error'
     })().catch(error=>{
       if (!token.cancelled) row.detail=error instanceof CommitError ? storageError :
+        error instanceof DiscoveryError ? error.message :
         row.state==='initializing' ? '无法读取下载文件，请检查本机存储。' : ''
       row.state=token.cancelled?'paused':'error'
     }).finally(()=>{

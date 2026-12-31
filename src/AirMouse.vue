@@ -1,5 +1,8 @@
 <script setup lang="ts">
-import { onUnmounted, ref } from "vue";
+import { onMounted, onUnmounted, ref } from "vue";
+import { invoke } from "./diagnostics";
+
+const nativeMotion = String(import.meta.env.HARMONY) === "true" && "AutoBackup" in window;
 
 const emit = defineEmits<{ move: [dx: number, dy: number]; click: [] }>();
 const active = ref(false);
@@ -32,6 +35,13 @@ function motion(event: DeviceMotionEvent) {
   emit("move", yaw * scale, pitch * scale);
 }
 
+function sample(event: Event) {
+  const [alpha, beta, gamma, x, y, z, interval] = (event as CustomEvent<number[]>).detail;
+  if (![alpha, beta, gamma, x, y, z, interval].every(Number.isFinite)) return;
+  motion({ rotationRate: { alpha, beta, gamma }, accelerationIncludingGravity: { x, y, z },
+    interval, timeStamp: event.timeStamp } as DeviceMotionEvent);
+}
+
 async function start(e: PointerEvent) {
   if (pointer != null) return;
   pointer = e.pointerId;
@@ -39,7 +49,7 @@ async function start(e: PointerEvent) {
   error.value = "";
   const sensor = window.DeviceMotionEvent as typeof DeviceMotionEvent & { requestPermission?: () => Promise<string> };
   try {
-    if (!sensor || (!allowed && sensor.requestPermission && (await sensor.requestPermission()) !== "granted"))
+    if (!nativeMotion && (!sensor || (!allowed && sensor.requestPermission && (await sensor.requestPermission()) !== "granted")))
       throw new Error();
     allowed = true;
   } catch {
@@ -50,7 +60,15 @@ async function start(e: PointerEvent) {
   timer = setTimeout(() => {
     active.value = true;
     last = performance.now();
-    window.addEventListener("devicemotion", motion);
+    if (nativeMotion) {
+      window.addEventListener("harmony-motion", sample);
+      void invoke<boolean>("air_mouse", { mode: "start" }).catch(() => false).then(started => {
+        if (!started && pointer === e.pointerId) {
+          stop();
+          error.value = "无法使用运动传感器，请检查授权或使用触控板。";
+        }
+      });
+    } else window.addEventListener("devicemotion", motion);
     timer = setTimeout(() => { error.value = "未收到运动传感器数据，请使用触控板。"; }, 1000);
   }, 180);
 }
@@ -59,11 +77,22 @@ function stop(e?: PointerEvent) {
   if (e && e.pointerId !== pointer) return;
   if (e?.type === "pointerup" && !active.value && allowed && !error.value) emit("click");
   clearTimeout(timer);
+  if (nativeMotion && active.value) void invoke("air_mouse", { mode: "stop" }).catch(() => {});
+  window.removeEventListener("harmony-motion", sample);
   window.removeEventListener("devicemotion", motion);
   pointer = undefined;
   active.value = false;
 }
-onUnmounted(stop);
+function exit() { stop(); }
+onMounted(() => {
+  document.addEventListener("visibilitychange", exit);
+  window.addEventListener("blur", exit);
+});
+onUnmounted(() => {
+  exit();
+  document.removeEventListener("visibilitychange", exit);
+  window.removeEventListener("blur", exit);
+});
 </script>
 
 <template>

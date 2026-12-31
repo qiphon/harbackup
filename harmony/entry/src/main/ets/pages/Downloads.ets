@@ -1,3 +1,5 @@
+import { promptAction } from '@kit.ArkUI';
+import { DownloadFolder } from './DownloadFolder';
 import { webview } from '@kit.ArkWeb';
 import { common } from '@kit.AbilityKit';
 import { picker, fileIo as fs } from '@kit.CoreFileKit';
@@ -50,13 +52,21 @@ export class Downloads {
   private jobs: Map<string, Job> = new Map();
   private saving: Promise<void> = Promise.resolve();
   private context: common.UIAbilityContext;
-  constructor(context: common.UIAbilityContext) {
+  private folder?: DownloadFolder;
+
+  private started(): void {
+    try { promptAction.showToast({ message: '下载中', duration: 2000 }); } catch { /* Page closed. */ }
+  }
+
+  constructor(context: common.UIAbilityContext, folder?: DownloadFolder) {
+    this.folder = folder;
     this.context = context;
     this.removeOrphans().catch(() => {});
     this.delegate.onBeforeDownload((item: webview.WebDownloadItem) => {
+      if (this.jobs.has(item.getGuid())) return;
       const job = new Job(item, this.context.cacheDir);
       this.jobs.set(job.progress.id, job);
-      try { item.start(job.path); }
+      try { item.start(job.path); this.started(); }
       catch { job.progress.status = 'failed'; this.defer(job); }
     });
     this.delegate.onDownloadUpdated((item: webview.WebDownloadItem) => {
@@ -97,6 +107,7 @@ export class Downloads {
     const transfer = new ArchiveDownload();
     job.archive = transfer;
     this.jobs.set(job.progress.id, job);
+    this.started();
     transfer.receive(file, job.path, (count: number, total: number | null) => {
       job.progress.received = count;
       job.progress.total = total;
@@ -225,6 +236,7 @@ export class Downloads {
       try {
         webview.WebDownloadManager.setDownloadDelegate(this.delegate);
         webview.WebDownloadManager.resumeDownload(job.item);
+        this.started();
       }
       catch {
         job.progress.status = 'failed';
@@ -242,18 +254,24 @@ export class Downloads {
 
   private async save(job: Job): Promise<void> {
     try {
-      const config = new picker.DocumentSaveOptions();
-      config.newFileNames = [job.progress.name];
-      const paths = await new picker.DocumentViewPicker(this.context).save(config);
-      if (!paths.length) {
-        job.progress.status = 'cancelled';
-        job.progress.detail = '已取消保存，可重试选择位置。';
-        this.defer(job);
-        return;
+      const automatic = await this.folder?.save(job.path, job.progress.name).catch(() => '');
+      if (automatic) {
+        job.progress.name = automatic;
+        job.progress.detail = '已保存至下载目录。';
+      } else {
+        const config = new picker.DocumentSaveOptions();
+        config.newFileNames = [job.progress.name];
+        const paths = await new picker.DocumentViewPicker(this.context).save(config);
+        if (!paths.length) {
+          job.progress.status = 'cancelled';
+          job.progress.detail = '已取消保存，可重试选择位置。';
+          this.defer(job);
+          return;
+        }
+        const output = await fs.open(paths[0], fs.OpenMode.WRITE_ONLY | fs.OpenMode.TRUNC);
+        try { await fs.copyFile(job.path, output.fd); }
+        finally { await fs.close(output); }
       }
-      const output = await fs.open(paths[0], fs.OpenMode.WRITE_ONLY | fs.OpenMode.TRUNC);
-      try { await fs.copyFile(job.path, output.fd); }
-      finally { await fs.close(output); }
       job.progress.status = 'saved';
       if (!this.isSeed(job)) fs.unlink(job.path).catch(() => {});
       this.trim();

@@ -30,12 +30,12 @@ const pending = new Map<string, { result: Promise<ArrayBuffer | undefined>; want
 const waiting: (() => void)[] = [];
 let readers = 0;
 
-async function readPhoto(key: string, id: string, wanted: (() => boolean)[], link?: string) {
+async function readPhoto(key: string, id: string, wanted: (() => boolean)[], link?: string, thumbnail = false) {
   if (readers < 2) readers++;
   else await new Promise<void>(resume => waiting.push(resume));
   try {
     if (!wanted.some(visible => visible())) return;
-    return link ? await invoke<ArrayBuffer>("lan_library_preview", { link, id })
+    return link ? await invoke<ArrayBuffer>("lan_library_preview", { link, id, ...(thumbnail ? {thumbnail:true} : {}) })
       : await invoke<ArrayBuffer>("lan_image_preview", { id });
   } finally {
     pending.delete(key);
@@ -45,15 +45,15 @@ async function readPhoto(key: string, id: string, wanted: (() => boolean)[], lin
   }
 }
 
-export function receivedPhoto(id: string, visible: () => boolean, link?: string) {
-  const key = JSON.stringify([link, id]);
+export function receivedPhoto(id: string, visible: () => boolean, link?: string, thumbnail = false) {
+  const key = JSON.stringify([link, id, thumbnail]);
   const current = pending.get(key);
   if (current) {
     current.wanted.push(visible);
     return current.result;
   }
   const wanted = [visible];
-  const result = Promise.resolve().then(() => readPhoto(key, id, wanted, link));
+  const result = Promise.resolve().then(() => readPhoto(key, id, wanted, link, thumbnail));
   pending.set(key, { result, wanted });
   return result;
 }

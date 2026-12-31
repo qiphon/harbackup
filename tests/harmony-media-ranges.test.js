@@ -208,3 +208,28 @@ it.each(['normal','extended','fast-start','oversize'])('prefetches a trailing MP
   }
   media.clear()
 })
+
+it('serves remote library video ranges only via the session reader and rejects short blocks', async () => {
+  const {media, session, get} = setup()
+  const read = vi.fn(async (url,start) => new Uint8Array(start===0 ? BLOCK : 1).fill(17).buffer)
+  const url = media.openLibrary(2*BLOCK,'旅行.mp4',read)
+  const result = get('bytes=2-3',{url})
+  await result.done
+  expect([...result.data]).toEqual([17,17])
+  expect(read).toHaveBeenCalledWith(url,0)
+  expect(session.fetch).not.toHaveBeenCalled()
+  const broken = get('bytes='+BLOCK+'-',{url})
+  await broken.done
+  expect(broken.status).toBe(502)
+  media.close(url)
+  expect(get('bytes=0-',{url})).toBeNull()
+})
+
+it.each([['3gpp','video/3gpp'],['avi','video/x-msvideo'],['mpg','video/mpeg'],
+  ['mpeg','video/mpeg'],['ts','video/mp2t'],['m2ts','video/mp2t'],['flv','video/x-flv'],['wmv','video/x-ms-wmv']])(
+  'offers a matching library playback ticket for %s', (ext,mime) => {
+    const {media,get} = setup()
+    const url = media.openLibrary(16,'clip.'+ext,vi.fn())
+    expect(get('', {method:'HEAD',url}).mime).toBe(mime)
+    media.close(url)
+  })

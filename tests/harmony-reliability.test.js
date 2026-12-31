@@ -184,3 +184,39 @@ it('merges native and browser jobs and measures rates only for running tasks',as
   clearTransfers()
   expect(await transfers(native,bt)).toHaveLength(2)
 })
+
+it('uses one signed hint from a drive listing, without exposing it to the UI or backup tasks',async()=>{
+  const {invoke,list,native,calls,replies}=setup()
+  const hint={...shared,thumbs:{url2:'http://thumb.baidu.com/signed'}}
+  expect(JSON.stringify(await list(hint))).not.toContain('signed')
+  expect(new URL(native.mock.calls.find(([op])=>op==='request')[1].url).searchParams.get('web')).toBe('web')
+  await invoke('drive_thumbnail',selection)
+  expect(native).toHaveBeenCalledWith('thumbnail',{url:'https://thumb.baidu.com/signed'})
+  expect(calls.map(x=>x.method)).toEqual(['list'])
+  replies.push({list:[]})
+  await invoke('list_file_backups',{folder:'Backup'})
+  expect(new URL(native.mock.calls.at(-1)[1].url).searchParams.has('web')).toBe(false)
+})
+
+it.each(['expired','failed','other directory'])('falls back from %s thumbnail hints',async mode=>{
+  vi.useFakeTimers()
+  const {invoke,native,list,replies,calls}=setup()
+  await list({...shared,thumbs:{url1:'https://thumb.baidu.com/old'}})
+  if (mode==='expired') vi.advanceTimersByTime(120001)
+  if (mode==='failed') native.mockRejectedValueOnce(new Error('gone'))
+  if (mode==='other directory') {
+    replies.push({list:[]})
+    await invoke('drive_list',{directory:'/another'})
+  }
+  replies.push({list:[{...shared,thumbs:{url1:'https://thumb.baidu.com/new'}}]})
+  await invoke('drive_thumbnail',selection)
+  expect(calls.at(-1).method).toBe('filemetas')
+  expect(native).toHaveBeenCalledWith('thumbnail',{url:'https://thumb.baidu.com/new'})
+})
+
+it('requires confirmation for the exact delete operation even when the parent request succeeded',async()=>{
+  const {invoke,list,replies}=setup()
+  await list()
+  replies.push({list:[shared]},{errno:0})
+  await expect(invoke('drive_delete',selection)).rejects.toContain('操作失败')
+})

@@ -22,7 +22,15 @@
 - [ ] 调试时确认目标设备在调试 Profile 的授权范围内。手动登记设备用 **UDID**，可在 DevEco Studio 的设备信息中查看。下文 `hdc` 连接用的是目标 ID，两者用途不同。
 - [ ] 检查证书和 Profile 的类型、关联关系及有效期。调试用调试证书和调试 Profile，发布用发布证书和目标渠道对应的发布 Profile。新增测试设备或更换关联证书后，重新生成并下载相应 Profile。
 
-当前模块声明的 `INTERNET`、`GET_NETWORK_INFO`、`FILE_ACCESS_PERSIST`、`KEEP_BACKGROUND_RUNNING` 在 CI 使用的 SDK 6.1.1.280 中均为普通级别、系统授予权限。当前清单无需为这四项另配特权 ACL。文件夹授权、网盘登录和后台任务仍需分别在设备上验证。
+### 相册权限与签名 Profile
+
+整库自动备份和局域网整库共享新增 **`ohos.permission.READ_IMAGEVIDEO`**。CI 使用的 SDK 6.1.1.280 在 `openharmony/toolchains/lib/PermissionDefinitions.json` 中将其列为 `system_basic`，授予方式为 `user_grant`，支持通过 Profile 配置。构建未签名 HAP 不能验证签名权限。
+
+- [ ] 在 AGC 对应应用核实受限权限申请和批准范围，按真实用途说明整库备份、系统调度期间的读取、向已配对设备共享及撤销途径。普通级别应用检查调试和发布 Profile 的 ACL 是否分别覆盖 `ohos.permission.READ_IMAGEVIDEO`。权限变更后重新生成签名 Profile，确保本地签名使用新文件。
+- [ ] 安装后分别测试两项主动授权入口。仅允许访问部分媒体时验证可见范围，拒绝后仍应能手选项目。检查系统撤权后不再读取整库，后台任务和对端请求均不会主动弹窗。
+- [ ] 使用同一签名身份和更高的版本号验证覆盖升级。应用市场内升级还要求该应用在对应市场存在可用的新版本。
+
+`INTERNET`、`GET_NETWORK_INFO`、`FILE_ACCESS_PERSIST`、`KEEP_BACKGROUND_RUNNING`、`GYROSCOPE` 和 `ACCELEROMETER` 在该 SDK 中均为普通级别、系统授予权限。文件夹授权、传输通知、网盘登录、后台调度、空中鼠标仍需在设备上分别验证。
 
 ## 自动调试签名
 

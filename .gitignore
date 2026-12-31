@@ -37,3 +37,4 @@ harmony/local.properties
 harmony/entry/src/main/resources/rawfile/
 *.p12
 *.p7b
+harmony/entry/src/main/ets/pages/BackgroundJob.js

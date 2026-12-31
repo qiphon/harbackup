@@ -90,6 +90,16 @@ async function pinPair(){
   const [{link:callback}]=(await b.status()).connections
   return {a,b,link,callback}
 }
+it('pairing two Harmony devices never grants system input or records key events as chat', async()=>{
+  const {a,b,link,callback}=await pinPair()
+  await expect(a.invoke('input_send',{link,events:[]})).rejects.toMatch(/允许本机控制键鼠/)
+  await expect(a.invoke('input_send',{link,events:[{type:'text',text:'private'}]})).rejects.toBeTruthy()
+  await a.invoke('input_cancel',{link})
+  expect(await b.invoke('lan_messages',{link:callback})).toEqual([])
+  expect(await a.invoke('lan_messages',{link})).toEqual([])
+  await a.invoke('lan_sharing_disconnect',{link})
+  await expect(a.invoke('input_send',{link,events:[]})).rejects.toMatch(/断开/)
+})
 it('rejects a wrong PIN, rotates a used PIN and blocks stale grants after disconnect',async()=>{
   const {a,b,target}=await pair()
   const {pin}=await b.status()
@@ -403,4 +413,11 @@ it('holds a background task for each side of a paired file transfer, never an id
   await part(cancelled,0)
   await a.invoke('peer_file_finish',{id:cancelled,cancel:true})
   await vi.waitFor(()=>expect(a.activity.slice(2)).toEqual(['backupBegin','backupEnd']))
+})
+
+it('announces sender-only input support from the local bridge before and after discovery', async()=>{
+  const a=device('192.168.1.2','A')
+  expect((await a.status()).input_sender_only).toBe(true)
+  await a.start()
+  expect((await a.status()).input_sender_only).toBe(true)
 })

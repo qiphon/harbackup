@@ -401,3 +401,21 @@ it.each([["mouse","仅鼠标"],["keyboard","仅键盘"]])("接收授权可限制
   expect(calls("input_allow")).toEqual([{link,scope}]);
   expect(view.get('[aria-label="键盘和鼠标"] [role="status"]').text()).toContain(label);
 });
+
+it("只发送输入的鸿蒙端不展示本机控制授权，切换网络后停止临时遥控", async () => {
+  replies.screen_platform = "harmonyos";
+  replies.lan_sharing_status.input_sender_only = true;
+  const view = mount(LanSharing, { attachTo: document.body });
+  await flushPromises();
+  const panel = view.get('[data-panel="lan-input"]');
+  await panel.get(".panel-heading").trigger("click");
+  expect(panel.text()).toContain("电脑键鼠共享");
+  expect(view.text()).not.toContain("允许对方控制本机");
+  await click(panel, "控制对方");
+  expect(view.get('[aria-label="远程触控板"]').exists()).toBe(true);
+  expect(calls("input_send")[0]).toEqual({ link, events: [] });
+  replies.lan_sharing_status = { ...replies.lan_sharing_status, network_changed: true };
+  await vi.advanceTimersByTimeAsync(1800);
+  expect(calls("input_cancel")).toContainEqual({ link });
+  expect(calls("input_allow")).toEqual([]);
+});

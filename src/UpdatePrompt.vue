@@ -197,6 +197,17 @@ async function resetUpdate() {
   }
 }
 
+async function storeUpdate() {
+  if (busy.value) return;
+  checking.value = true;
+  message.value = "正在检查应用市场…";
+  try {
+    message.value = await invoke<string>("store_update");
+  } catch {
+    message.value = "暂时无法访问应用市场，请稍后重试。";
+  } finally { checking.value = false; }
+}
+
 async function check() {
   if (busy.value) return;
   checking.value = true;
@@ -290,6 +301,7 @@ async function install() {
           <small v-if="channelNotice" role="status">{{ channelNotice }}</small>
         </template>
         <button class="primary check-upgrade" :disabled="busy || info?.supported === false" @click="check">检查升级</button>
+        <button v-if="info?.downloadOnly" class="secondary" :disabled="busy" @click="storeUpdate">通过应用市场升级</button>
       </template>
       <template v-if="update">
         <strong>发现新版 {{ update.tag }}</strong>

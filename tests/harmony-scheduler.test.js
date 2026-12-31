@@ -257,3 +257,229 @@ it('stops a single scan without clearing the schedule or triggering another scan
   expect((await configure('check')).running).toBe(true)
   await vi.waitFor(()=>expect(invoke).toHaveBeenCalled())
 })
+
+function durableSetup() {
+  vi.useFakeTimers()
+  const local=new Map(), queue=new Map()
+  const storage={getItem:key=>local.get(key),setItem:(key,value)=>local.set(key,value)}
+  const row=(n,index)=>({name:'image-'+n+'.jpg',key:n.toString(16).padStart(64,'0'),index})
+  const state={rows:[row(1,-1),row(2,-2),row(3,-3)],mode:'off',active:true,available:true,enabled:false}
+  const native=vi.fn(async(action,args)=>{
+    if(action==='backupQueue'){
+      if(args.text===undefined) return queue.get(args.id)||''
+      if(args.text) queue.set(args.id,args.text)
+      else queue.delete(args.id)
+      return ''
+    }
+    if(action==='workActive') return state.active
+    if(action==='workEnter') return state.available
+    if(action==='workStatus') return {running:false,notifications:state.enabled,...state.work}
+    if(action==='workNotify') state.enabled=true
+    if(action==='scheduleWork') return state.available
+    if(action==='autoLibrary'){
+      if(state.denied) throw Error('denied')
+      return {name:state.mode=args.mode,id:'live-id'}
+    }
+    if(action==='restoreLibrary') return state.denied?'':state.mode
+    if(action==='autoMedia') return {name:'3',id:'picked-id'}
+    if(action==='restoreMedia') return '3'
+    if(action==='autoFolder') return {name:'Scope',id:'folder-id'}
+    if(action==='restoreFolder') return 'Scope'
+    if(action==='scanFolder') return state.rows
+    if(action==='wifi') return true
+    if(action==='backupBegin') return true
+  })
+  const invoke=vi.fn(async command=>command==='list_file_backups'?{has_more:false,versions:[]}:'done')
+  function create(worker=false){
+    const scheduler=createScheduler(native,storage,invoke)
+    return mode=>scheduler.configure({mode,folder:'Camera',worker})
+  }
+  const uploads=()=>invoke.mock.calls.filter(([command])=>command==='upload_backup_file').map(([,args])=>args)
+  const plan=()=>native.mock.calls.filter(([command])=>command==='scheduleWork').at(-1)[1]
+  return {native,queue,local,create,run:create(),state,row,invoke,uploads,plan}
+}
+
+it('combines optional live media, picker and folder grants without broadening access on restore',async()=>{
+  const {native,run,create,state,plan}=durableSetup()
+  await run('pickFolder')
+  await run('pickMedia')
+  expect(await run('images')).toMatchObject({mode:'images',mediaCount:3,treeName:'Scope'})
+  expect(native).toHaveBeenCalledWith('scanFolder',{includeMedia:true,includeLibrary:true,includeFolder:true})
+  expect(JSON.parse(plan().text)).toMatchObject({mediaId:'picked-id',libraryId:'live-id',mode:'images',id:'folder-id'})
+  await run('allowMobile')
+  expect(plan().allowMobile).toBe(true)
+  await run('both')
+  native.mockClear()
+  const restart=create()
+  expect((await restart()).mode).toBe('both')
+  expect(native).not.toHaveBeenCalledWith('autoLibrary',expect.anything())
+  state.denied=true
+  expect(await restart('check')).toMatchObject({mode:'off',mediaCount:3,treeName:'Scope',
+    warning:expect.stringContaining('授权已失效')})
+  expect(native).toHaveBeenCalledWith('scanFolder',{includeMedia:true,includeFolder:true})
+  await expect(restart('videos')).rejects.toContain('手选')
+  state.denied=false
+  await restart('videos')
+  expect(await restart('mediaOff')).toMatchObject({mode:'off',mediaCount:3,treeName:'Scope'})
+  await restart('off')
+  expect(plan().text).toBe('')
+})
+
+it('persists pending opaque keys only and remaps them to new indices before new files on restart',async()=>{
+  const {run,create,state,queue,row,invoke,uploads,native}=durableSetup()
+  invoke.mockImplementation(async (cmd,{name})=>{
+    if(cmd==='list_file_backups') return {versions:[]}
+    if(name==='image-2.jpg') throw 'interrupted'
+    return 'ok'
+  })
+  expect((await run('both')).pending).toBe(1)
+  expect(JSON.stringify([...queue])).not.toMatch(/image|jpg|Camera|live-id/)
+  expect([...queue.values()]).toContain(row(2,0).key)
+  state.rows=[row(4,-15),row(3,-16),row(2,-17)]
+  invoke.mockClear()
+  invoke.mockImplementation(async cmd=>cmd==='list_file_backups'?{versions:[]}:null)
+  expect((await create()()).pending).toBe(0)
+  expect(uploads().map(row=>row.index)).toEqual([-17,-15,-16])
+  expect(queue.size).toBe(0)
+  expect(native).toHaveBeenCalledWith('workProgress',{done:3,total:3})
+})
+
+it('keeps bounded blocks when interrupted and never uses a stale handle absent from the new scan',async()=>{
+  const {run,create,state,queue,row,invoke,uploads,native}=durableSetup()
+  state.rows=Array.from({length:205},(_,i)=>row(i+1,-1-i))
+  invoke.mockImplementation(async cmd=>{
+    if(cmd==='list_file_backups') return {versions:[]}
+    state.active=false
+    return 'ok'
+  })
+  expect((await run('videos')).message).toContain('已停止本次自动备份')
+  expect(JSON.parse(queue.get('pending')).count).toBe(3)
+  expect([...queue.values()].every(text=>text.length<=7300)).toBe(true)
+  expect(native).toHaveBeenCalledWith('workLeave')
+  state.active=true
+  state.rows=[row(10,-51),row(7,-52),row(1,-53)]
+  invoke.mockClear()
+  invoke.mockImplementation(async cmd=>cmd==='list_file_backups'?{versions:[]}:null)
+  await create()('check')
+  expect(uploads().map(item=>item.index)).toEqual([-52,-51,-53])
+  expect(queue.size).toBe(0)
+})
+
+it('runs a restored system job with no UI prompts, supports notifications and skips a second scan if busy',async()=>{
+  const {native,run,create,state,invoke}=durableSetup()
+  expect((await run('images')).notifications).toBe(false)
+  expect((await run('notifications')).notifications).toBe(true)
+  native.mockClear()
+  invoke.mockClear()
+  vi.stubGlobal('document',{hidden:true})
+  expect((await create(true)('check')).message).toContain('上传 3')
+  expect(native.mock.calls.map(([name])=>name)).not.toContain('autoLibrary')
+  expect(native.mock.calls.map(([name])=>name)).not.toContain('scheduleWork')
+  expect(native.mock.calls.map(([name])=>name)).not.toContain('backupBegin')
+  vi.stubGlobal('document',{hidden:false})
+  state.available=false
+  invoke.mockClear()
+  const status=await run('wifiOnly')
+  expect(status.registration).toContain('前台继续')
+  expect(invoke).not.toHaveBeenCalled()
+})
+
+it.each(['manual','timer'])('does not restart a pending queue from a notification launch before %s resume',async cause=>{
+  const {state,create,run,native,invoke,queue,uploads}=durableSetup()
+  invoke.mockImplementation(async cmd=>{
+    if(cmd==='list_file_backups') return {versions:[]}
+    throw Error('upload failed')
+  })
+  await run('pickFolder')
+  expect(queue.has('pending')).toBe(true)
+  vi.advanceTimersByTime(100)
+  state.work={resumeAfter:Date.now()+3600000,updatedAt:Date.now(),pending:3}
+  const resume=create()
+  invoke.mockClear()
+  native.mockClear()
+  expect(await resume()).toMatchObject({pending:3,running:false,message:expect.stringContaining('已停止本次')})
+  vi.advanceTimersByTime(3599999)
+  await resume()
+  expect(queue.has('pending')).toBe(true)
+  expect(native.mock.calls.some(([op])=>op==='workEnter')).toBe(false)
+  invoke.mockImplementation(async cmd=>cmd==='list_file_backups'?{versions:[]}:null)
+  if (cause==='timer') vi.advanceTimersByTime(1)
+  await resume(cause==='manual'?'check':undefined)
+  expect(native).toHaveBeenCalledWith('workEnter',{manual:cause==='manual'})
+  expect(uploads()).toHaveLength(3)
+  expect(queue.size).toBe(0)
+})
+
+it('merges completed background stats before a cold-start poll and preserves them on failure',async()=>{
+  const {run,create,state,native,local}=durableSetup()
+  await run('pickFolder')
+  vi.advanceTimersByTime(3600100)
+  const now=Date.now()
+  state.work={lastCheck:now,lastUpload:now-1,updatedAt:now,pending:0,message:'后台已完成'}
+  const poll=create()
+  native.mockClear()
+  expect(await poll()).toMatchObject({lastCheck:now,lastUpload:now-1,pending:0,message:'后台已完成'})
+  expect(JSON.parse(local.get('backup.schedule.v1'))).toMatchObject({lastCheck:now,lastUpload:now-1,pending:0})
+  vi.advanceTimersByTime(1000)
+  state.work={lastCheck:0,lastUpload:now+1,updatedAt:Date.now(),pending:1,message:'未完成'}
+  expect(await poll()).toMatchObject({lastCheck:now,lastUpload:now+1,pending:1,message:'未完成'})
+  expect(native.mock.calls.some(([op])=>op==='scanFolder')).toBe(false)
+})
+
+it('does not mark a failed worker upload as a successful check or drop its pending key',async()=>{
+  const {run,create,invoke,queue,row}=durableSetup()
+  const previous=await run('pickFolder')
+  vi.advanceTimersByTime(3600000)
+  invoke.mockImplementation(async (cmd,{name})=>{
+    if(cmd==='list_file_backups') return {versions:[]}
+    if(name==='image-2.jpg') throw Error('failed')
+    return 'ok'
+  })
+  const status=await create(true)('check')
+  expect(status).toMatchObject({lastCheck:previous.lastCheck,lastUpload:Date.now(),pending:1})
+  expect([...queue.values()]).toContain(row(2,0).key)
+})
+
+it('returns real background run stats and progress without exposing authorized source details',async()=>{
+  const {runScheduledBackup}=await import('../harmony/background.mjs')
+  vi.useFakeTimers()
+  const plan=JSON.stringify({id:'folder-id',folder:'Camera',mode:'off'})
+  const queue=new Map(), progress=[]
+  const perform=vi.fn(async(action,text)=>{
+    const a=JSON.parse(text)
+    if(action==='credentials') return JSON.stringify({access_token:'mock'})
+    if(action==='restoreFolder') return 'Private folder'
+    if(action==='scanFolder') return [{name:'original.jpg',key:'a'.repeat(64),index:-1}]
+    if(action==='workProgress') progress.push(a)
+    if(action==='backupQueue') {
+      if(a.text===undefined) return queue.get(a.id)||''
+      if(a.text) queue.set(a.id,a.text)
+      else queue.delete(a.id)
+      return ''
+    }
+    if(action==='request') {
+      const method=new URL(a.url).searchParams.get('method')
+      if(method==='list') return '{"list":[]}'
+      if(method==='precreate') return '{"return_type":2}'
+      throw Error('unexpected mock request')
+    }
+    if(action==='hash') return {size:10,hashes:['1'.repeat(32)],digest:'b'.repeat(64)}
+    return true
+  })
+  const result=await runScheduledBackup(plan,false,perform)
+  expect(result).toEqual({message:expect.stringContaining('上传 1'),lastCheck:Date.now(),lastUpload:Date.now(),pending:0})
+  expect(progress.at(-1)).toMatchObject({done:1,total:1,pending:0,lastUpload:Date.now()})
+  expect(queue.size).toBe(0)
+  expect(JSON.stringify([result,progress])).not.toMatch(/Private folder|original.jpg|folder-id/)
+})
+
+it('does not report a completed check or revoke a grant after a background auth failure',async()=>{
+  const {runScheduledBackup}=await import('../harmony/background.mjs')
+  const perform=vi.fn(async action=>{
+    if(action==='credentials') return JSON.stringify({access_token:'old',expires:1})
+    throw Error('unexpected operation')
+  })
+  expect(await runScheduledBackup('{"id":"folder-id","folder":"Camera"}',false,perform))
+    .toEqual({message:expect.stringContaining('授权')})
+  expect(perform.mock.calls).toEqual([['credentials','{}']])
+})

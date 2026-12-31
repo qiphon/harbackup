@@ -55,3 +55,19 @@ it('shows only actual network throughput and excludes cached bytes from remainin
   expect(view.text()).not.toContain('MiB/s')
   expect(view.text()).toContain('正在校验 SHA-256')
 })
+
+it('opens AppGallery only after the user requests a system update and keeps both GitHub channels',async()=>{
+  const store=vi.fn(async()=> '请在系统升级窗口中确认更新。')
+  invoke.mockImplementation(async key=>{
+    if(key==='update_info') return {version:'1',downloadOnly:true,supported:true,actionsChannel:true}
+    if(key==='store_update') return store()
+  })
+  const view=mount(Update,{props:{expanded:true}})
+  await flushPromises()
+  expect(store).not.toHaveBeenCalled()
+  expect(view.findAll('option')).toHaveLength(2)
+  await view.findAll('button').find(button=>button.text().includes('应用市场')).trigger('click')
+  await flushPromises()
+  expect(store).toHaveBeenCalledOnce()
+  expect(view.text()).toContain('系统升级窗口')
+})

@@ -1,12 +1,14 @@
+import { forgetLibrary } from './lan-live.mjs'
 import { createLibrary, libraryCommands } from './lan-library.mjs'
 import { transferActivity } from './lan-activity.mjs'
-import { sendInput, cancelInput } from './lan-input.mjs'
+import { sendInput, cancelInput, sendRemoteInput, stopRemoteInput } from './lan-input.mjs'
 import { base64, createTransport, decode, encode, endpoint, token } from './lan-http.mjs'
 import { pairing, trusts, forget, validName, incoming, outgoing, openFrame, sealFrame } from './lan-pair.mjs'
 import { webConversation } from './lan-web.mjs'
 import { history, safeName, room, validFrame, imagePreview } from './lan-room.mjs'
 
-const commands=new Set([...libraryCommands,'mouse_send','mouse_cancel','lan_resume','set_lan_resume','lan_sharing_status','lan_sharing_start','lan_sharing_stop','lan_sharing_connect',
+const commands=new Set([...libraryCommands,'mouse_send','mouse_cancel','input_send','input_cancel',
+  'lan_resume','set_lan_resume','lan_sharing_status','lan_sharing_start','lan_sharing_stop','lan_sharing_connect',
   'lan_web_messages','lan_web_begin','lan_web_append','lan_web_send',
   'lan_answer_pair','lan_sharing_disconnect','lan_sharing_clipboard','lan_sharing_files','lan_messages','lan_send_message',
   'disable_auto_pair','forget_lan_device','lan_status','lan_history','lan_download','lan_start','lan_stop','lan_image_preview',
@@ -26,7 +28,16 @@ function log(peer,mine,text,file_bytes,id) {
 }
 
 export function createLan(native,storage,devices,name,background){
-  const call=(op,params)=>native('lan',{op,...params})
+  // Forget applies to explicit revocation and to replacement/eviction of an
+  // old pairing. Revoke its live grants before awaiting disk or asset I/O.
+  const call=async(op,params)=>{
+    if(op==='forget'){
+      const s=current
+      if(s) for(const peer of peers(s)) if(peer.trustId===params.id) drop(s,peer,false)
+      await forgetLibrary(storage,call,params.id)
+    }
+    return native('lan',{op,...params})
+  }
   let current,starting=false,serial=0
   async function adapters(){
     const list=await call('interfaces').catch(()=>[])
@@ -79,6 +90,8 @@ export function createLan(native,storage,devices,name,background){
       const recent=[{ip:p.ip,name:p.name},...devices().filter(d=>d.ip!==p.ip||d.name!==p.name)]
       storage.setItem('lan.known',JSON.stringify(recent.slice(0,32)))
       s.peers.set(p.link,p)
+      // Slow folder permission checks must not delay the pairing handshake.
+      void s.library.restore(p).catch(()=>{if(s.peers.get(p.link)===p) drop(s,p,false)})
     }catch(error){
       revoke(s,p.grant)
       throw error
@@ -229,7 +242,7 @@ export function createLan(native,storage,devices,name,background){
       const {port,discovery,bonjour,direct}=await call('start',{ip,data:enabled?code:'',name:enabled?username:''})
       if(attempt!==serial || (resuming&&preference()!==resuming)) throw '启动已取消'
       endpoint(ip,port)
-      const s={alive:true,enabled,ip,network:networkKey(adapter),address:ip+':'+port,name:username,discovery,bonjour,
+      const s={alive:true,native,enabled,ip,network:networkKey(adapter),address:ip+':'+port,name:username,discovery,bonjour,
         code,direct,pin:token().slice(0,12),nearby:new Map(),peers:new Map(),clipboard:null,
         paused,dialing:new Set(),tick:0,nextReply:0,broadcast:broadcast(ip,adapter.prefix),
         packet:encode(JSON.stringify({protocol,name:username,port}))}
@@ -272,7 +285,7 @@ export function createLan(native,storage,devices,name,background){
   async function snapshot(){
     const interfaces=await adapters()
     const s=current?.enabled?current:null
-    const base={known:devices(),auto_paired:trusts(storage).map(({name,ip,port})=>({name,ip,port})),
+    const base={input_sender_only:true,known:devices(),auto_paired:trusts(storage).map(({name,ip,port})=>({name,ip,port})),
       interfaces,enabled:!!s,name:name(),devices:[],connections:[],error:null,clipboard:null}
     if(!s) return base
     const discovered=await nearby(s)
@@ -357,6 +370,8 @@ export function createLan(native,storage,devices,name,background){
     switch(command){
       case 'mouse_send': return sendInput(s,peer,a)
       case 'mouse_cancel': return cancelInput(peer)
+      case 'input_send': return sendRemoteInput(s,peer,a)
+      case 'input_cancel': return stopRemoteInput(s,peer)
       case 'lan_answer_pair': return s.pair.answer(a)
       case 'lan_sharing_connect': return s.pair.connect(a)
       case 'lan_sharing_disconnect':

@@ -3,10 +3,12 @@ import { preferences } from '@kit.ArkData';
 import { photoAccessHelper } from '@kit.MediaLibraryKit';
 import { fileShare, picker, fileUri, fileIo as fs } from '@kit.CoreFileKit';
 import { backgroundTaskManager } from '@kit.BackgroundTasksKit';
-import { util } from '@kit.ArkTS';
+import { util, buffer } from '@kit.ArkTS';
+import { cryptoFramework } from '@kit.CryptoArchitectureKit';
+import { AlbumPage, albumGranted, albumPage, requestAlbum } from './Album';
 import { deviceInfo } from '@kit.BasicServicesKit';
 
-interface Selection { index: number; name: string }
+interface Selection { index: number; name: string; key?: string }
 interface Picked { items: Selection[]; cancelled: boolean }
 interface Granted { name: string; id: string }
 interface BackupEntry { path: string; name: string }
@@ -28,11 +30,12 @@ async function directoryStamp(path: string): Promise<string> {
   if (!stat.mtimeNs || !stat.ctimeNs || !stat.ino) return '';
   return stat.ino.toString() + ':' + stat.mtimeNs.toString() + ':' + stat.ctimeNs.toString();
 }
-async function collect(root: string, cache?: Map<string, Listing>): Promise<BackupEntry[]> {
+async function collect(root: string, cache?: Map<string, Listing>, active: () => boolean = () => true): Promise<BackupEntry[]> {
   const entries: BackupEntry[] = [];
   const base = new fileUri.FileUri(root).path;
   const pending: string[] = [''];
   while (pending.length > 0) {
+    if (!active()) throw new Error('stopped');
     const directory = pending.pop() as string;
     const current = base + directory;
     const stamp = cache ? await directoryStamp(current) : '';
@@ -62,8 +65,7 @@ async function collect(root: string, cache?: Map<string, Listing>): Promise<Back
   return entries;
 }
 
-// The system picker grants only the items the user selected. No unrestricted
-// READ_IMAGEVIDEO entitlement is needed and no URI is shared with the page.
+// Explicit item selection is independent of the optional live album grant.
 async function gallery(mode: string): Promise<string[]> {
   const options = new photoAccessHelper.PhotoSelectOptions();
   options.MIMEType = mode === 'images' ? photoAccessHelper.PhotoViewMIMETypes.IMAGE_TYPE :
@@ -77,17 +79,38 @@ function policy(uri: string): fileShare.PolicyInfo[] {
   return [{ uri: uri, operationMode: fileShare.OperationMode.READ_MODE }];
 }
 
+interface SharedFolder { uri: string }
+function sharedFolder(context: common.Context, uri: string): boolean {
+  const store = preferences.getPreferencesSync(context, { name: 'lanLibrary' });
+  for (const key of Object.keys(store.getAllSync())) {
+    const value = store.getSync(key, '') as string;
+    if (value && (JSON.parse(value) as SharedFolder).uri === uri) return true;
+  }
+  return false;
+}
+
+// The queue must survive a restart without storing paths or the short-lived
+// negative file indices. A match only prioritizes work, never skips hashing.
+function queueKey(path: string): string {
+  const hash = cryptoFramework.createMd('SHA256');
+  hash.updateSync({ data: new util.TextEncoder().encodeInto(path) });
+  return buffer.from(hash.digestSync().data).toString('hex');
+}
+
 export class BackupSources {
-  private context: common.UIAbilityContext;
+  private context: common.Context;
   private manual: Map<number, string> = new Map();
   private automatic: Map<number, string> = new Map();
   private listings: Map<string, Listing> = new Map();
   private sequence: number = 0;
   private tree: string = '';
   private media: string[] = [];
+  private libraryMode: string = 'off';
   private running: boolean = false;
   private cancelled: () => void = () => { this.running = false; };
-  constructor(context: common.UIAbilityContext) {
+  private canScan: () => boolean;
+  constructor(context: common.Context, active: () => boolean = () => true) {
+    this.canScan = active;
     this.context = context;
   }
 
@@ -100,7 +123,7 @@ export class BackupSources {
     options.maxSelectNumber = mode === 'single' || mode === 'folder' ? 1 : 100;
     if (mode === 'folder') options.selectMode = picker.DocumentSelectMode.FOLDER;
     const paths = mode === 'images' || mode === 'videos' ? await gallery(mode) :
-      await new picker.DocumentViewPicker(this.context).select(options);
+      await new picker.DocumentViewPicker(this.context as common.UIAbilityContext).select(options);
     const entries: BackupEntry[] = mode === 'folder' && paths.length ? await collect(paths[0]) :
       paths.map((path: string): BackupEntry => { return { path: path, name: label(path) }; });
     const items: Selection[] = [];
@@ -128,7 +151,7 @@ export class BackupSources {
     store.deleteSync('id');
     store.deleteSync('uri');
     await store.flush();
-    if (root) {
+    if (root && !sharedFolder(this.context, root)) {
       try { await fileShare.deactivatePermission(policy(root)); } catch {}
       try { await fileShare.revokePermission(policy(root)); } catch {}
     }
@@ -139,7 +162,7 @@ export class BackupSources {
     const options = new picker.DocumentSelectOptions();
     options.selectMode = picker.DocumentSelectMode.FOLDER;
     options.maxSelectNumber = 1;
-    const paths = await new picker.DocumentViewPicker(this.context).select(options);
+    const paths = await new picker.DocumentViewPicker(this.context as common.UIAbilityContext).select(options);
     if (!paths.length) return { name: '', id: '' };
     const root = paths[0];
     const store = this.settings();
@@ -201,21 +224,68 @@ export class BackupSources {
     return true;
   }
 
-  async scan(includeFolder: boolean, includeMedia: boolean): Promise<Selection[]> {
+  async library(mode: string): Promise<Granted> {
+    if (!['images', 'videos', 'both'].includes(mode)) throw new Error('mode');
+    if (!await requestAlbum(this.context as common.UIAbilityContext)) throw new Error('permission');
+    const id = util.generateRandomUUID();
+    const store = this.settings();
+    store.putSync('libraryId', id);
+    store.putSync('libraryMode', mode);
+    await store.flush();
+    this.libraryMode = mode;
+    this.automatic.clear();
+    return { name: mode, id: id };
+  }
+
+  restoreLibrary(id: string): string {
+    const store = this.settings();
+    if (!id || id !== store.getSync('libraryId', '') || !albumGranted(this.context)) return '';
+    const mode = store.getSync('libraryMode', '') as string;
+    if (!['images', 'videos', 'both'].includes(mode)) return '';
+    this.libraryMode = mode;
+    return mode;
+  }
+
+  async forgetLibrary(): Promise<boolean> {
+    this.libraryMode = 'off';
+    this.automatic.clear();
+    const store = this.settings();
+    store.deleteSync('libraryId');
+    store.deleteSync('libraryMode');
+    await store.flush();
+    return true;
+  }
+
+  async scan(includeFolder: boolean, includeMedia: boolean, includeLibrary: boolean = false): Promise<Selection[]> {
     const root = this.tree;
     const media = this.media;
     if ((includeFolder && !root) || (includeMedia && !media.length)) throw new Error('source');
-    const entries: BackupEntry[] = includeFolder ? await collect(root, this.listings) : [];
+    const entries: BackupEntry[] = includeFolder ? await collect(root, this.listings, this.canScan) : [];
     if (includeMedia) {
       for (const uri of media) entries.push({ path: uri, name: label(uri) });
     }
+    const mode = this.libraryMode;
+    if (includeLibrary) {
+      let offset: number | null = 0;
+      while (offset !== null) {
+        if (!this.canScan()) throw new Error('stopped');
+        const page: AlbumPage = await albumPage(this.context, mode, offset, 250);
+        if (mode !== this.libraryMode) throw new Error('changed');
+        for (const entry of page.items) entries.push({ path: entry.path, name: entry.name });
+        offset = page.next;
+      }
+    }
     if (this.tree !== root || this.media !== media) throw new Error('changed');
     const items: Selection[] = [];
+    const seen: Set<string> = new Set();
     this.automatic.clear();
     for (const entry of entries) {
+      if (items.length % 100 === 0 && !this.canScan()) throw new Error('stopped');
+      if (seen.has(entry.path)) continue;
+      seen.add(entry.path);
       const index = -(++this.sequence);
       this.automatic.set(index, entry.path);
-      items.push({ index: index, name: entry.name });
+      items.push({ index: index, name: entry.name, key: queueKey(entry.path) });
     }
     return items;
   }
@@ -243,12 +313,13 @@ export class BackupSources {
 
   async begin(): Promise<boolean> {
     if (this.running) return true;
+    const context = this.context as common.UIAbilityContext;
     const agent = await wantAgent.getWantAgent({
-      wants: [{ bundleName: this.context.abilityInfo.bundleName, abilityName: this.context.abilityInfo.name }],
+      wants: [{ bundleName: context.abilityInfo.bundleName, abilityName: context.abilityInfo.name }],
       actionType: wantAgent.OperationType.START_ABILITY,
       requestCode: 1, actionFlags: [wantAgent.WantAgentFlags.UPDATE_PRESENT_FLAG]
     });
-    await backgroundTaskManager.startBackgroundRunning(this.context,
+    await backgroundTaskManager.startBackgroundRunning(context,
       backgroundTaskManager.BackgroundMode.DATA_TRANSFER, agent);
     this.running = true;
     if (deviceInfo.sdkApiVersion >= 15) {
@@ -265,7 +336,7 @@ export class BackupSources {
     }
     if (this.running) {
       this.running = false;
-      await backgroundTaskManager.stopBackgroundRunning(this.context);
+      await backgroundTaskManager.stopBackgroundRunning(this.context as common.UIAbilityContext);
     }
     return true;
   }

@@ -2,17 +2,21 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { Keyboard, MousePointer2 } from "@lucide/vue";
 import FeaturePanel from "./FeaturePanel.vue";
+import InputControl from "./InputControl.vue";
 import { invoke } from "./diagnostics";
 import { useSharedInput } from "./sharedInput";
 
-type Mode = "typing" | "pointer" | "keyboard";
+type Mode = "typing" | "pointer" | "keyboard" | "remote";
 type Peer = { link: string; name: string };
-const props = withDefaults(defineProps<{ peers: Peer[]; activeLink?: string; visible?: boolean }>(), { visible: true });
+const props = withDefaults(defineProps<{
+  peers: Peer[]; activeLink?: string; visible?: boolean; reconnecting?: string[]
+}>(), { visible: true });
 const emit = defineEmits<{ pick: [link: string]; inputState: [status: string] }>();
 const panel = ref<HTMLElement>();
 const field = ref<HTMLTextAreaElement>();
 const selected = ref(props.activeLink || props.peers[0]?.link || "");
 const peer = computed(() => props.peers.find(p => p.link === selected.value));
+const available = computed(() => props.visible && !!peer.value && !props.reconnecting?.includes(selected.value));
 const mode = ref<Mode>();
 const inUse = computed(() => !!mode.value);
 defineExpose({ panel, inUse });
@@ -40,7 +44,7 @@ type Packet = { x: number; y: number; buttons: number; wheel: number; horizontal
 const pending: Packet[] = [];
 function stop(reason = "") {
   if (mode.value) {
-    void invoke("mouse_cancel", { link: selected.value }).catch(() => {});
+    void invoke(mode.value === "remote" ? "input_cancel" : "mouse_cancel", { link: selected.value }).catch(() => {});
     emit("inputState", "");
   }
   generation++;
@@ -56,7 +60,7 @@ function stop(reason = "") {
   message.value = reason;
 }
 function foreground() {
-  return !!peer.value && props.visible && !document.hidden;
+  return available.value && !document.hidden;
 }
 function send(packet: Packet | null) {
   return invoke<string>("mouse_send", {
@@ -73,12 +77,16 @@ async function start(target: Mode) {
   message.value = "";
   x.value = y.value = target === "typing" ? 0 : 32768;
   try {
-    const next = await send(null);
+    // Confirm the receiving device's temporary grant before mounting its
+    // controller. The empty batch also starts the input heartbeat chain.
+    let next = "";
+    if (target === "remote") await invoke<void>("input_send", { link: selected.value, events: [] });
+    else next = await send(null);
     if (id !== generation) return;
     if (!foreground()) return stop();
     challenge = next;
     connected.value = true;
-    keyboard.value = target !== "pointer";
+    keyboard.value = target === "keyboard" || target === "typing";
     emit("inputState", "正在控制 " + peer.value?.name);
   } catch (error) { fail(id, error); }
 }
@@ -185,17 +193,21 @@ function choose(link: string) {
   if (selected.value !== link) stop();
   selected.value = link;
 }
-watch(() => props.visible, visible => { if (!visible) blur(); });
+watch(available, ready => { if (!ready) blur(); });
 watch(() => props.activeLink, link => choose(link ?? props.peers[0]?.link ?? ""));
 watch(() => props.peers, peers => { if (!peer.value) choose(peers[0]?.link ?? ""); });
 onMounted(() => {
   window.addEventListener("blur", blur);
+  window.addEventListener("harmony-input-stop", blur);
+  window.addEventListener("autobackup-exit", blur);
   window.addEventListener("keydown", escape, true);
   document.addEventListener("visibilitychange", visibility);
 });
 onBeforeUnmount(() => {
   stop();
   window.removeEventListener("blur", blur);
+  window.removeEventListener("harmony-input-stop", blur);
+  window.removeEventListener("autobackup-exit", blur);
   window.removeEventListener("keydown", escape, true);
   document.removeEventListener("visibilitychange", visibility);
 });
@@ -203,7 +215,7 @@ onBeforeUnmount(() => {
 
 <template>
   <FeaturePanel name="lan-input" label="键鼠共享" :icon="Keyboard" :pinned="inUse" collapsed
-    hint="用本机键盘和触控板控制已配对的电脑">
+    hint="临时遥控或共享本机键盘与触控板">
     <section ref="panel" tabindex="-1" aria-label="键鼠共享" data-lan-section="键鼠共享">
       <template v-if="!mode">
         <label>已配对设备
@@ -211,13 +223,27 @@ onBeforeUnmount(() => {
             <option v-for="(item,index) in peers" :key="item.link" :value="item.link">{{ index + 1 }} · {{ item.name }}</option>
           </select>
         </label>
-        <small>请先在电脑端允许相应的控制方式。本机只发送当前面板的输入，切出应用后会停止。</small>
+        <small>本机只发送当前面板的输入，切出应用后会停止。</small>
+        <p v-if="!available" role="status">请在网络恢复、设备重新连接后再开始控制。</p>
         <div class="actions">
-          <button type="button" class="primary" :disabled="!peer" @click="start('typing')"><Keyboard :size="16"/>仅共享键盘</button>
-          <button type="button" :disabled="!peer" @click="start('pointer')"><MousePointer2 :size="16"/>触控板</button>
-          <button type="button" :disabled="!peer" @click="start('keyboard')">触控板和键盘</button>
+          <strong>远程触控板</strong>
+          <button type="button" class="primary" :disabled="!available" @click="start('remote')">
+            <MousePointer2 :size="16" aria-hidden="true"/>控制对方
+          </button>
+        </div>
+        <small>请对方先在「远程触控板」中临时授权。可用手势或空中鼠标操作，也可查看对方投屏并定位。</small>
+        <strong>电脑键鼠共享</strong>
+        <small>请选择电脑端已授权的模式。</small>
+        <div class="actions">
+          <button type="button" :disabled="!available" @click="start('typing')"><Keyboard :size="16"/>仅共享键盘</button>
+          <button type="button" :disabled="!available" @click="start('pointer')"><MousePointer2 :size="16"/>触控板</button>
+          <button type="button" :disabled="!available" @click="start('keyboard')">触控板和键盘</button>
         </div>
         <p v-if="message" role="alert">{{ message }}</p>
+      </template>
+      <template v-else-if="mode === 'remote' && connected && peer">
+        <strong role="status">正在临时遥控 · {{ peer.name }}</strong>
+        <InputControl :key="peer.link" :peer="peer" @stop="stop" />
       </template>
       <template v-else>
         <div class="actions">
@@ -256,7 +282,7 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
-section, label { display: grid; gap: 10px; min-width: 0; }
+section, label { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; min-width: 0; }
 .actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
 strong { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 small { color: var(--muted-foreground); }

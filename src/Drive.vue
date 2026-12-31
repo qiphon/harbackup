@@ -1,80 +1,94 @@
 <script setup lang="ts">
 const harmony = String(import.meta.env.HARMONY) === "true";
 import { reasonFor } from "./operationLog";
-import { HardDrive, Folder, Image, Film, Music, File, ArrowLeft, RefreshCw, Download, Trash2 } from "@lucide/vue";
+import { HardDrive, Folder, Image, Film, Music, File, FileText, ArrowLeft, RefreshCw, Download, Trash2, Ellipsis, FolderPlus } from "@lucide/vue";
 import FeaturePanel from "./FeaturePanel.vue";
 import { Channel } from "@tauri-apps/api/core";
 import { invoke, record, convertFileSrc } from "./diagnostics";
 import ErikaVideo from "./ErikaVideo.vue";
-import { isPhoto } from "./photo";
+import type Hls from "hls.js";
+import DriveQuality from "./DriveQuality.vue";
+import { preference, previewKind, rendition, savePreference } from "./drivePreview";
+import { acquireThumbnail } from "./driveThumbnail";
+import { decodeText } from "./driveText";
+import DriveText from "./DriveText.vue";
+import DriveManager from "./DriveManager.vue";
+import { applyChange, child, parent, readPage, type Entry, type DriveChange } from "./driveFiles";
 import PhotoPreview from "./PhotoPreview.vue";
 import DriveThumbnail from "./DriveThumbnail.vue";
 import MediaLoading from "./MediaLoading.vue";
 import { computed, nextTick, onMounted, onUnmounted, ref } from "vue";
 
-type Entry = { id: string; name: string; folder: boolean; size: number; archivedName?: string };
 const props = defineProps<{ gallery?: { directory: string; files: Omit<Entry, "folder">[]; id: string } }>();
 const emit = defineEmits<{ dismiss: [] }>();
 function dismiss() {
   close();
   if (props.gallery) emit("dismiss");
 }
-type Stream = { ticket: string; url: string; native_video?: boolean; segmented?: boolean };
+type Stream = { ticket: string; url: string; native_video?: boolean; hls?: boolean; segmented?: boolean };
 const items = ref<Entry[]>([]);
 const directory = ref("/");
 const more = ref(false);
 const loading = ref(false);
 const message = ref("");
 const saving = ref("");
-const removal = ref<Entry>();
-const confirmBox = ref<HTMLDialogElement>();
-const deleting = ref(false);
+const manager = ref<InstanceType<typeof DriveManager>>();
+type Action = "menu" | "delete" | "mkdir" | "rename";
+const operation = ref<{ initial: Action; file?: Entry }>();
+const destination = ref("");
 
-async function askDelete(file: Entry) {
-  if (saving.value || loading.value || removal.value) return;
-  removal.value = file;
-  await nextTick();
-  confirmBox.value?.showModal();
+function manage(initial: Action, file?: Entry) {
+  if (saving.value || loading.value || operation.value || props.gallery) return;
+  operation.value = { initial, file };
 }
 
-function cancelDelete() {
-  if (deleting.value) return;
-  confirmBox.value?.close();
-  removal.value = undefined;
+function cancelManagement(refresh: boolean) {
+  operation.value = undefined;
+  if (refresh) void load(directory.value);
 }
 
-async function confirmDelete(archive = false) {
-  const file = removal.value;
-  if (!file || deleting.value) return;
-  deleting.value = true;
+async function restore(file: Entry) {
+  if (!file.archivedName || loading.value || saving.value || operation.value) return;
+  const change: DriveChange = {action:"restore", file};
+  loading.value = true;
   try {
-    await invoke(archive ? "drive_archive" : "drive_delete", { directory: directory.value, id: file.id, name: file.name, folder: !!file.folder });
-    if (disposed) return;
-    items.value = items.value.filter(item => item.id !== file.id);
+    await applyChange(directory.value, change);
+  } catch (err) {
+    message.value = String(err);
+    return;
+  } finally { loading.value = false; }
+  if (!disposed) await changed(change);
+}
+
+async function changed(event: DriveChange) {
+  operation.value = undefined;
+  const { action } = event;
+  // Keep confirmed changes visible even if the subsequent directory read fails.
+  if (action === "delete" || action === "move" || action === "archive" || action === "restore") {
+    items.value = items.value.filter(item => item.id !== event.file.id);
     offset = Math.max(0, offset - 1);
-    await load(directory.value);
-    message.value = (archive ? "已在原目录标记为已回收，可随时还原 " : "已删除 ") + file.name + (message.value ? "。刷新失败，请重新加载目录。" : "");
-  } catch (error) {
-    message.value = String(error);
-  } finally {
-    deleting.value = false;
-    cancelDelete();
+  } else if (action === "rename") {
+    event.file.name = event.newName;
+    delete event.file.archivedName;
   }
-}
-async function restoreFile(file: Entry) {
-  if (!file.archivedName || loading.value || deleting.value || saving.value) return;
-  deleting.value = true;
-  try {
-    await invoke("drive_restore", {directory:directory.value, id:file.id, name:file.name, folder:file.folder});
-    if (!disposed) {
-      await load(directory.value);
-      if (!message.value) message.value = "已还原 " + file.archivedName;
-    }
-  } catch (err) { message.value = String(err); }
-  finally { deleting.value = false; }
+  await load(directory.value);
+  if (disposed) return;
+  const notice = { mkdir: "已新建文件夹", rename: "已重命名", copy: "已复制", move: "已移动", delete: "已删除",
+    archive: "已在原目录标记为已回收，可随时还原", restore: "已还原" };
+  const name = action === "mkdir" ? event.name : action === "copy" || action === "rename" ? event.newName : event.file.archivedName ?? event.file.name;
+  if ((action === "copy" || action === "move") && event.destination !== directory.value) {
+    destination.value = event.destination;
+  }
+  message.value = notice[action] + " " + name + (message.value ? "。刷新失败，请重新加载目录。" : "");
 }
 const cache = ref<{ done: number; total: number }>();
-const preview = ref<Stream & { file: Entry }>();
+const preview = ref<Stream & { file: Entry; text?: ReturnType<typeof decodeText> }>();
+const videoMode = ref(preference(true));
+const photoMode = ref(preference(false));
+const qualityNotice = ref("");
+const erikaPlayer = ref<InstanceType<typeof ErikaVideo>>();
+let hls: Hls | undefined;
+let thumbnail: ReturnType<typeof acquireThumbnail> | undefined;
 const nativePlaying = ref(false);
 const media = ref<HTMLMediaElement>();
 const dialog = ref<HTMLDivElement>();
@@ -92,9 +106,13 @@ function supportsInlineMp4(file: Entry) {
 function erikaFailed(position: number, reason: string, streamError: boolean) {
   if (!erika.value) return;
   resumeAt = position;
-  if (preview.value?.native_video && !software.value && !streamError) {
+  if ((preview.value?.native_video || preview.value?.segmented) && !software.value && !streamError) {
     // OffscreenCanvas can only be transferred once. Remount with a fresh canvas.
     software.value = true;
+    return;
+  }
+  if (preview.value?.segmented && !refreshed) {
+    retryDirect(preview.value.file);
     return;
   }
   playbackNotice.value = "liberika " + reason + "，已切换到应用内兼容播放。";
@@ -122,11 +140,9 @@ let offset = 0;
 let disposed = false;
 
 function kind(file: Entry) {
-  if (file.folder) return "folder";
-  if (isPhoto(file.name)) return "photo";
-  if (/\.(mp3|m4a|aac|wav|flac|ogg|oga|opus|weba)$/i.test(file.name.trimEnd())) return "audio";
-  return /\.(mp4|m4v|webm|mov|ogv|mkv|3gp)$/i.test(file.name.trimEnd()) ? "video" : "file";
+  return file.folder ? "folder" : previewKind(file.name);
 }
+const hasVideo = computed(() => items.value.some(file => kind(file) === "video"));
 const photos = computed(() => items.value.filter(file => kind(file) === "photo"));
 const photoIndex = computed(() => photos.value.findIndex(file => file.id === currentFile.value?.id));
 const nearbyPhotos = computed(() => {
@@ -139,7 +155,7 @@ function stepPhoto(delta: number) {
   if (target) void open(target);
 }
 function photoKey(event: KeyboardEvent) {
-  if (photoIndex.value < 0 || event.altKey || event.ctrlKey || event.metaKey) return;
+  if (event.target instanceof HTMLSelectElement || photoIndex.value < 0 || event.altKey || event.ctrlKey || event.metaKey) return;
   if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
     event.preventDefault();
     stepPhoto(event.key === "ArrowLeft" ? -1 : 1);
@@ -158,18 +174,18 @@ async function load(path: string, append = false) {
   loading.value = true;
   message.value = "";
   try {
-    const start = append ? offset : 0;
-    const page = await invoke<{items: Entry[]; more: boolean}>("drive_list", { directory: path, offset: start });
-    const merged = append ? items.value.concat(page.items) : page.items;
-    items.value = [...new Map(merged.map(file => [file.id, file])).values()];
+    destination.value = "";
+    const page = await readPage(path, append ? { items: items.value, offset, more: more.value } : undefined);
+    items.value = page.items;
     directory.value = path;
-    offset = start + 100;
+    offset = page.offset;
     more.value = page.more;
   } catch (error) { message.value = String(error); }
   finally { loading.value = false; }
 }
 async function download(file: Entry) {
   if (saving.value) return;
+  destination.value = "";
   saving.value = file.name;
   message.value = "";
   try { message.value = await invoke<string>("drive_download", { id: file.id, directory: directory.value }); }
@@ -224,6 +240,10 @@ async function playNative() {
 function imageError(event: Event) {
   const image = preview.value;
   if (!image || (event.target as HTMLImageElement).getAttribute("src") !== image.url) return;
+  if (image.url.startsWith("data:")) {
+    void open(image.file, { retry: true, original: true });
+    return;
+  }
   if (image.url.startsWith("http://127.0.0.1:")) {
     record("drive_image", "retry", { step:"loopback" });
     image.url = convertFileSrc(image.ticket, "drive");
@@ -233,11 +253,17 @@ function imageError(event: Event) {
   fail("图片预览失败，请重试或下载原文件。");
 }
 
+function retryDirect(file: Entry) {
+  refreshed = true;
+  if (media.value?.currentTime) resumeAt = media.value.currentTime;
+  void open(file, { retry:true, automatic:true, original:true });
+}
 function mediaError(player: HTMLMediaElement | null, fallbackCode?: number) {
   const current = preview.value;
   if (!current || !player || media.value !== player || disposed || nativePlaying.value || erika.value) return;
   const code = player.error?.code ?? fallbackCode;
   if (code === 1) return; // User abort or a superseded resource.
+  if (current.hls) return fallbackToOriginal();
   if (tryErikaOnError && (code === 3 || code === 4)) {
     tryErikaOnError = false;
     if (player.currentTime > 0) resumeAt = player.currentTime;
@@ -249,9 +275,7 @@ function mediaError(player: HTMLMediaElement | null, fallbackCode?: number) {
   const reason = code === 2 ? "network" : code === 3 ? "decode" : code === 4 ? "unsupported" : "unknown";
   if (!refreshed && (code !== 3 || current.segmented)) {
     record("media_player", "retry", { step:"load", reason });
-    refreshed = true;
-    if (player.currentTime > 0) resumeAt = player.currentTime;
-    void open(current.file, true, true);
+    retryDirect(current.file);
     return;
   }
   if (current.native_video) {
@@ -271,6 +295,11 @@ function close() {
   nativePlaying.value = false;
   manualPlay.value = false;
   attempt++;
+  hls?.destroy();
+  hls = undefined;
+  thumbnail?.release();
+  thumbnail = undefined;
+  qualityNotice.value = "";
   ready();
   tryErikaOnError = false;
   cache.value = undefined;
@@ -282,7 +311,7 @@ function close() {
 function fail(reason: string) {
   const file = currentFile.value;
   if (failure.value || !file) return;
-  if (kind(file) !== "photo") record("media_player", "error", {
+  if (playable(file)) record("media_player", "error", {
     step: buffering.value ? "buffer" : preview.value ? "decode" : "load", reason: reasonFor(reason)
   });
   if (media.value?.currentTime) resumeAt = media.value.currentTime;
@@ -294,12 +323,8 @@ function fail(reason: string) {
 function watchBuffer() {
   clearTimeout(timer);
   timer = setTimeout(() => {
-    if (preview.value?.segmented && !refreshed) {
-      refreshed = true;
-      if (media.value?.currentTime) resumeAt = media.value.currentTime;
-      void open(preview.value.file, true, true);
-      return;
-    }
+    if (preview.value?.hls) return fallbackToOriginal();
+    if (preview.value?.segmented && !refreshed) return retryDirect(preview.value.file);
     if (preview.value?.native_video) {
       record("media_player", "paused", { step:"buffer", reason:"timeout" });
       ready();
@@ -307,7 +332,7 @@ function watchBuffer() {
       playbackNotice.value = "视频缓冲较慢，可继续等待或手动选择系统播放器。";
     }
     else fail("缓冲超时，请检查网络后重试。");
-  }, preview.value?.segmented ? 18000 : preview.value && kind(preview.value.file) === "video" ? 300_000 : 30_000);
+  }, preview.value?.hls ? 20_000 : preview.value?.segmented ? 18_000 : preview.value && kind(preview.value.file) === "video" ? 300_000 : 30_000);
 }
 function bufferedEnd() {
   const ranges = media.value?.buffered;
@@ -335,8 +360,53 @@ function metadata() {
     resumeAt = 0;
   }
 }
-async function open(file: Entry, retry = false, automatic = false) {
-  if (file.folder) return load((directory.value === "/" ? "" : directory.value) + "/" + file.name);
+function changeQuality(video: boolean, mode: string) {
+  if (video) videoMode.value = mode;
+  else photoMode.value = mode;
+  savePreference(video, mode);
+  const file = currentFile.value;
+  if (!file) return;
+  if (video) resumeAt = media.value?.currentTime ?? erikaPlayer.value?.currentTime ?? resumeAt;
+  void open(file, { retry: true });
+}
+
+function fallbackToOriginal() {
+  if (!preview.value?.hls) return;
+  resumeAt = media.value?.currentTime || resumeAt;
+  void open(preview.value.file, { retry: true, original: true });
+}
+
+async function playHls(current: number) {
+  const player = media.value;
+  if (current !== attempt || !player || !preview.value?.hls) return;
+  const url = preview.value.url;
+  try {
+    if (player.canPlayType("application/vnd.apple.mpegurl")) {
+      player.src = url;
+      await playMedia();
+      return;
+    }
+    const { default: Hls } = await import("hls.js/light");
+    if (current !== attempt) return;
+    if (!Hls.isSupported()) return fallbackToOriginal();
+    hls = new Hls({ enableWorker:false, maxBufferLength: 12, maxMaxBufferLength: 24, backBufferLength: 12,
+      startPosition: resumeAt > 0 ? resumeAt : -1 });
+    hls.on(Hls.Events.ERROR, (_, data) => {
+      if (current === attempt && data.fatal) fallbackToOriginal();
+    });
+    hls.on(Hls.Events.MANIFEST_PARSED, () => {
+      if (current === attempt) void playMedia();
+    });
+    hls.attachMedia(player as HTMLVideoElement);
+    hls.loadSource(url);
+  } catch {
+    if (current === attempt) fallbackToOriginal();
+  }
+}
+
+async function open(file: Entry, options: { retry?: boolean; automatic?: boolean; original?: boolean } = {}) {
+  const { retry, automatic, original } = options;
+  if (file.folder) return load(child(directory.value, file.name));
   if (kind(file) === "file") return;
   close();
   const current = attempt;
@@ -346,9 +416,36 @@ async function open(file: Entry, retry = false, automatic = false) {
   if (!automatic) refreshed = false;
   if (!retry) { speed.value = 1; resumeAt = 0; }
   message.value = "";
-  timer = setTimeout(() => fail("获取网盘链接超时，请重试。"), 310_000);
   try {
     const video = kind(file) === "video";
+    const photo = kind(file) === "photo";
+    if (kind(file) === "text") {
+      timer = setTimeout(() => fail("文本读取超时，请重试。"), 30_000);
+      const bytes = file.size === 0 ? [] : await invoke<ArrayBuffer | number[]>("drive_text", {directory:directory.value, id:file.id});
+      if (disposed || current !== attempt) return;
+      clearTimeout(timer);
+      preview.value = {file, text:decodeText(bytes), ticket:"", url:""};
+      pending.value = undefined;
+      return;
+    }
+    const mode = rendition(video, video ? videoMode.value : photoMode.value, file.size);
+    if (photo && mode === "thumbnail" && !original) {
+      thumbnail = acquireThumbnail(directory.value, file.id, true);
+      timer = setTimeout(() => {
+        if (current === attempt) void open(file, { retry: true, original: true });
+      }, 5000);
+      const url = await thumbnail.result;
+      if (disposed || current !== attempt) return;
+      clearTimeout(timer);
+      if (url) {
+        preview.value = {file, ticket:"", url};
+        pending.value = undefined;
+        qualityNotice.value = "缩略图 · 可切换原图查看细节";
+        return;
+      }
+    }
+    timer = setTimeout(() => fail("获取网盘链接超时，请重试。"), 310_000);
+    const quality = video && !original && mode !== "original" ? mode : undefined;
     const progress = !harmony && video ? new Channel<[number, number] | null>() : undefined;
     if (progress) {
       progress.onmessage = status => {
@@ -362,9 +459,8 @@ async function open(file: Entry, retry = false, automatic = false) {
         }
       };
     }
-    const result = await invoke<string | Stream>("drive_preview", {
-      directory: directory.value, id: file.id, progress, ...(harmony && automatic ? { direct: true } : {}),
-    });
+    const result = await invoke<string | Stream>("drive_preview", { directory: directory.value, id: file.id, progress,
+      ...(quality ? {quality} : {}), ...(harmony && automatic ? {direct:true} : {}) });
     const ticket = typeof result === "string" ? result : result.ticket;
     if (disposed || current !== attempt) return release(ticket);
     clearTimeout(timer);
@@ -373,9 +469,24 @@ async function open(file: Entry, retry = false, automatic = false) {
     catch (error) { release(ticket); throw error; }
     preview.value = { ...stream, file };
     pending.value = undefined;
-    const canUseErika = !harmony && video && hasCanvas && ("VideoDecoder" in window || !!preview.value.native_video);
-    tryErikaOnError = canUseErika && !automatic && supportsInlineMp4(file);
-    erika.value = canUseErika && !automatic && !tryErikaOnError;
+    if (stream.hls) {
+      qualityNotice.value = "当前画质 · " + quality + "p";
+      buffer();
+      await nextTick();
+      await playHls(current);
+      return;
+    }
+    if (mode !== "original") {
+      if (video) qualityNotice.value = "转码流不可用，已切换原画";
+      if (photo) qualityNotice.value = "缩略图不可用，已切换原图";
+    }
+    // Only the local range bridge can feed a decoder worker on HarmonyOS.
+    // Native playback is tried first, and a credentialed direct URL never leaves it.
+    const canUseErika = video && hasCanvas && (harmony
+      ? stream.segmented && stream.url.startsWith("https://harbackup.invalid/media/")
+      : "VideoDecoder" in window || !!stream.native_video);
+    tryErikaOnError = !!canUseErika && !automatic && (harmony || supportsInlineMp4(file));
+    erika.value = !!canUseErika && !automatic && !tryErikaOnError;
     if (playable(file) && !erika.value) {
       buffer();
       void nextTick(() => { if (current === attempt) void playMedia(); });
@@ -387,10 +498,10 @@ async function open(file: Entry, retry = false, automatic = false) {
   }
 }
 function back() {
-  if (removal.value) { cancelDelete(); return true; }
+  if (operation.value) { manager.value?.cancel(); return true; }
   if (currentFile.value) dismiss();
   else if (directory.value !== "/") {
-    if (!loading.value) void load(directory.value.slice(0, directory.value.lastIndexOf("/")) || "/");
+    if (!loading.value) void load(parent(directory.value));
   } else return false;
   return true;
 }
@@ -402,7 +513,7 @@ onMounted(() => {
   if (!props.gallery) return void load("/");
   directory.value = props.gallery.directory;
   items.value = props.gallery.files.map(file => ({ ...file, folder: false }));
-  const first = photos.value.find(file => file.id === props.gallery?.id);
+  const first = items.value.find(file => file.id === props.gallery?.id && kind(file) !== "file");
   if (first) void open(first);
   else emit("dismiss");
 });
@@ -419,52 +530,69 @@ onUnmounted(() => { disposed = true; close(); });
           <button v-if="directory !== '/'" aria-label="上一级" :disabled="loading"
             @click="back"><ArrowLeft :size="18"/></button>
           <strong class="file-name" :title="directory">{{ directory === "/" ? "全部文件" : directory }}</strong>
+          <button aria-label="新建文件夹" title="新建文件夹" :disabled="loading || !!saving" @click="manage('mkdir')">
+            <FolderPlus :size="18" aria-hidden="true" /><span class="create-label">新建文件夹</span>
+          </button>
           <button aria-label="刷新目录" :disabled="loading" @click="load(directory)"><RefreshCw :size="17"/></button>
         </header>
         <p role="status" :class="{ 'file-name': saving }" :title="saving || undefined">{{ saving ? "正在下载 · " + saving : loading ? "正在读取…" : message || (items.length ? "仅显示百度授权可访问的内容" : "此目录暂无可见文件") }}</p>
+        <button v-if="destination" class="open-destination" @click="load(destination)"><Folder :size="16"/>打开目标文件夹</button>
+        <div v-if="photos.length || hasVideo" class="quality-settings">
+          <DriveQuality v-if="hasVideo" video :mode="videoMode" @change="changeQuality(true, $event)" />
+          <DriveQuality v-if="photos.length" :video="false" :mode="photoMode" @change="changeQuality(false, $event)" />
+        </div>
         <button v-if="photos.length" class="secondary gallery" :disabled="loading" @click="open(photos[0])">
           <Image :size="17" aria-hidden="true" />浏览图片 · {{ photos.length }} 张{{ more ? "（已加载）" : "" }}
         </button>
-        <article v-for="file in items" :key="file.id">
+        <article v-for="file in items" :key="file.id" @contextmenu.prevent="manage('menu', file)"
+          @keydown.f2.prevent="manage('rename', file)">
           <button class="entry" data-entry :disabled="loading || kind(file) === 'file'" @click="open(file)">
             <DriveThumbnail v-if="kind(file) === 'photo'" :directory="directory" :id="file.id" />
-            <component v-else :is="{folder: Folder, photo: Image, video: Film, audio: Music, file: File}[kind(file)]" :size="23"/>
+            <component v-else :is="{folder: Folder, photo: Image, video: Film, audio: Music, text: FileText, file: File}[kind(file)]" :size="23"/>
             <span class="entry-info"><span class="file-name" :title="file.name">{{ file.archivedName ? "已回收 · " + file.archivedName : file.name }}</span><small>{{ file.folder ? "文件夹" : size(file.size) }}
-              {{ playable(file) ? " · 播放" : kind(file) === "photo" ? " · 预览" : "" }}</small></span>
+              {{ playable(file) ? " · 播放" : ["photo", "text"].includes(kind(file)) ? " · 预览" : "" }}</small></span>
           </button>
           <button v-if="!file.folder" class="file-action" :disabled="!!saving"
             :aria-label="'下载 ' + file.name" title="下载" @click="download(file)"><Download :size="14" aria-hidden="true"/></button>
-          <button v-if="harmony && file.archivedName" class="secondary" :disabled="!!saving || deleting || loading"
-            :aria-label="'还原 ' + file.archivedName" @click="restoreFile(file)">还原</button>
-          <button class="file-action remove" :disabled="loading || !!saving || deleting"
-            :aria-label="'删除 ' + file.name" title="删除" @click="askDelete(file)"><Trash2 :size="14" aria-hidden="true"/></button>
+          <button v-if="harmony && file.archivedName" class="secondary" :disabled="!!saving || loading"
+            :aria-label="'还原 ' + file.archivedName" @click="restore(file)">还原</button>
+          <button class="file-action" :disabled="loading || !!saving" aria-haspopup="dialog"
+            :aria-label="'更多操作 ' + file.name" title="更多操作" @click="manage('menu', file)"><Ellipsis :size="18" aria-hidden="true"/></button>
+          <button class="file-action remove" :disabled="loading || !!saving"
+            :aria-label="'删除 ' + file.name" title="删除" @click="manage('delete', file)"><Trash2 :size="14" aria-hidden="true"/></button>
         </article>
         <button v-if="more" class="more" :disabled="loading" @click="load(directory, true)">加载更多</button>
       </div>
     </FeaturePanel>
     <div v-if="currentFile" ref="dialog" role="dialog" aria-modal="true" aria-label="文件预览" tabindex="-1" @keydown.esc="dismiss" @keydown="photoKey">
       <header><strong class="file-name" :title="currentFile.name">{{ currentFile.name }}</strong><button @click="dismiss">关闭预览</button></header>
+      <div v-if="!nativePlaying && (kind(currentFile) === 'video' || kind(currentFile) === 'photo')" class="quality-settings">
+        <DriveQuality :video="kind(currentFile) === 'video'" :mode="kind(currentFile) === 'video' ? videoMode : photoMode"
+          @change="changeQuality(kind(currentFile!) === 'video', $event)" />
+        <small v-if="qualityNotice" role="status">{{ qualityNotice }}</small>
+      </div>
       <div v-if="failure && pending" class="preview-error">
         <DriveThumbnail v-if="kind(pending) === 'photo'" :directory="directory" :id="pending.id" fallback />
         <p role="alert" class="error">{{ failure }}</p>
-        <button class="primary" @click="open(pending, true)">{{ playable(pending) ? "重试播放" : "重试预览" }}</button>
+        <button class="primary" @click="open(pending, { retry: true })">{{ playable(pending) ? "重试播放" : "重试预览" }}</button>
       </div>
-      <MediaLoading v-else-if="!preview" class="preview-loading" title="正在获取网盘链接…" detail="正在准备预览，可随时关闭。" />
+      <MediaLoading v-else-if="!preview" class="preview-loading" :title="kind(currentFile) === 'text' ? '正在读取文本…' : '正在获取网盘链接…'" detail="正在准备预览，可随时关闭。" />
+      <DriveText v-else-if="preview.text" :name="preview.file.name" :content="preview.text" />
       <PhotoPreview v-else-if="kind(preview.file) === 'photo'" :key="preview.url"
         :name="preview.file.name" :url="preview.url" @error="imageError" @step="stepPhoto" />
       <MediaLoading v-else-if="nativePlaying" class="preview-loading" title="正在使用系统播放器…" />
-      <ErikaVideo v-else-if="erika" :key="preview.ticket + software" :software="software" @failed="erikaFailed" :url="preview.url" :rate="speed"
+      <ErikaVideo ref="erikaPlayer" v-else-if="erika" :key="preview.ticket + software" :software="software" @failed="erikaFailed" :url="preview.url" :rate="speed"
         :start="resumeAt" @fallback="useCompatibilityPlayer" />
       <template v-else>
         <p v-if="playbackNotice" role="status">{{ playbackNotice }}</p>
         <component :is="kind(preview.file) === 'audio' ? 'audio' : 'video'" :key="preview.ticket" ref="media"
-          controls playsinline preload="auto" :src="preview.url" @progress="progress"
+          controls playsinline preload="auto" :src="preview.hls ? undefined : preview.url" @progress="progress"
           @play="manualPlay = false; buffer()" @pause="ready"
           @loadedmetadata="metadata" @waiting="buffer" @seeking="buffer" @canplay="ready" @playing="ready(); manualPlay = false; playbackNotice = ''"
           @error="mediaError($event.target as HTMLMediaElement)" />
         <button v-if="manualPlay" class="primary" @click="playMedia">{{ kind(preview.file) === "audio" ? "播放音频" : "播放视频" }}</button>
         <MediaLoading v-else-if="buffering" :title="kind(preview.file) === 'audio' ? '正在缓冲音频…' : '正在缓冲视频…'" :detail="kind(preview.file) === 'audio' ? '收到足够数据后即可播放。' : '收到足够数据后即可播放，网络较慢时请耐心等待。'" />
-        <button v-if="preview.native_video && playbackNotice && hasCanvas" @click="open(preview.file, true)">重试播放</button>
+        <button v-if="preview.native_video && playbackNotice && hasCanvas" @click="open(preview.file, { retry: true })">重试播放</button>
         <button v-if="preview.native_video" @click="playNative">使用系统播放器</button>
       </template>
       <small v-if="cache && preview && !nativePlaying">后台缓存 {{ size(cache.done) }} / {{ size(cache.total) }}</small>
@@ -490,29 +618,21 @@ onUnmounted(() => { disposed = true; close(); });
         <button :disabled="!!saving" @click="download(currentFile); if (!gallery) close()">下载原文件</button>
       </footer>
     </div>
-    <dialog v-if="removal" ref="confirmBox" aria-labelledby="remove-title" @cancel.prevent="cancelDelete">
-      <strong id="remove-title">删除百度网盘{{ removal.folder ? "文件夹" : "文件" }}？</strong>
-      <p>{{ directory === "/" ? "" : directory }}/{{ removal.name }}</p>
-      <p v-if="harmony && !removal.archivedName">选择可恢复删除会在原目录重命名并保留文件，占用网盘空间。点击已回收项旁的「还原」即可恢复原名。</p>
-      <p v-if="harmony">直接删除{{ removal.folder ? "会同时删除所有子项，" : "后" }}无法在应用内还原。本地文件会保留。</p>
-      <p v-else-if="removal.folder">将同时删除此文件夹内的所有文件和子文件夹。本地文件会保留。</p>
-      <p v-else>仅删除网盘中的文件，本地文件会保留。</p>
-      <footer>
-        <button autofocus :disabled="deleting" @click="cancelDelete">取消</button>
-        <button v-if="harmony && !removal.archivedName" class="primary" :disabled="deleting" @click="confirmDelete(true)">可恢复删除</button>
-        <button class="remove" :disabled="deleting" @click="confirmDelete()">{{ deleting ? "正在删除…" : harmony ? "直接删除" : removal.folder ? "确认删除文件夹" : "确认删除" }}</button>
-      </footer>
-    </dialog>
+    <DriveManager v-if="operation" ref="manager" :recoverable="harmony" v-bind="operation" :directory="directory" :listing="{ items, more, offset }"
+      @cancel="cancelManagement" @changed="changed" @failed="operation = undefined; message = $event" />
   </section>
 </template>
 
 <style scoped>
+.quality-settings { display:flex; align-items:center; gap:8px 18px; flex-wrap:wrap; }
 .listing { display: flex; flex-direction: column; gap: 10px; }
 .remove { color: var(--destructive); background: var(--danger-muted); }
-dialog { width: min(360px, 90vw); box-sizing: border-box; color: var(--foreground); background: var(--card); border: 1px solid var(--border); border-radius: var(--radius); overflow-wrap: anywhere; }
-dialog::backdrop { background: #0008; }
-dialog footer { flex-wrap: wrap; }
-dialog footer button { margin-left: 0; flex-grow: 1; }
+.open-destination { align-self: flex-start; }
+@media (max-width: 520px) {
+  .create-label, .file-action.remove { display: none; }
+  .listing header { gap: 6px; }
+  .listing header button { width: 42px; padding: 0; }
+}
 .entry-info { flex: 1 1 0%; width: 0; min-width: 0; overflow: hidden; }
 .entry-info small { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .file-action { flex: none; width: 40px; min-height: 44px; padding: 0; box-shadow: none; }

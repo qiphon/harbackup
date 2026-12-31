@@ -21,6 +21,9 @@ function drivePlayer(): Plugin {
 // https://vite.dev/config/
 export default defineConfig(() => ({
   plugins: [vue(), drivePlayer()],
+  // ArkWeb loads a local, single-file module. Keep dynamically imported
+  // players in that module while the decoder worker stays a separate asset.
+  build: harmony ? { rolldownOptions: { output: { codeSplitting: false } } } : {},
   worker: { format: "es" as const, plugins: () => [drivePlayer()] },
   optimizeDeps: { exclude: ["@aimessoft/liberika-web"] },
   resolve: { alias: harmony ? { "@tauri-apps/api/core": process.cwd() + "/harmony/core.mjs" } : {} },

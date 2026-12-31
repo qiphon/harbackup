@@ -140,3 +140,29 @@ it('resumes a pending merge only after checking that the file does not already e
   expect(request.mock.calls.slice(2).map(([,args])=>args.method)).toEqual(['list','precreate','create'])
   expect(checkpoints.size).toBe(0)
 })
+
+it('resumes above 4 GiB and only retries the missing temporary block, once',async()=>{
+  const {native,fresh,path,request}=setup()
+  const hashes=Array(1025).fill('ab'), size=2**32+123
+  const progress=vi.fn(), guard=vi.fn()
+  native.mockResolvedValueOnce({size,hashes})
+  request.mockResolvedValueOnce({uploadid:'session',block_list:[1024]})
+    .mockRejectedValueOnce('分片传输暂时中断').mockResolvedValueOnce({md5:'ab'})
+    .mockResolvedValueOnce({path:path(1),size})
+  await fresh()(path(1),{index:1},guard,undefined,undefined,progress)
+  expect(request.mock.calls.map(([,p])=>p.method)).toEqual(['precreate','upload','upload','create'])
+  expect(request.mock.calls[1][2]).toMatchObject({part:1024,checksum:'ab'})
+  expect(request.mock.calls[2]).toEqual(request.mock.calls[1])
+  expect(progress.mock.calls.map(([n])=>n)).toEqual([2**32,size])
+})
+
+it('leaves the checkpoint after a second interruption and never retries create',async()=>{
+  const {fresh,path,request,checkpoints}=setup()
+  request.mockResolvedValueOnce({uploadid:'session',block_list:[0]}).mockRejectedValue('分片传输暂时中断')
+  await expect(fresh()(path(1),{index:1})).rejects.toBe('分片传输暂时中断')
+  expect(request).toHaveBeenCalledTimes(3)
+  expect(checkpoints.size).toBe(1)
+  request.mockResolvedValueOnce({uploadid:'session',block_list:[]})
+  await expect(fresh()(path(1),{index:1})).rejects.toBe('分片传输暂时中断')
+  expect(request).toHaveBeenCalledTimes(5)
+})

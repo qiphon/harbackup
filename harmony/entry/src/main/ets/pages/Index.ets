@@ -1,16 +1,20 @@
+import { AirMotion } from './AirMotion';
+import { DownloadFolder } from './DownloadFolder';
 import { downloadDriveFile } from './DriveDownload';
+import { LibraryPlayback } from './LibraryPlayback';
+import { DriveStream, driveText } from './DriveStream';
 import { MediaRanges } from './MediaRanges';
 import { pasteboard } from '@kit.BasicServicesKit';
 import { Torrent } from './Torrent';
 import { Camera } from './Camera';
 import { TorrentFiles } from './TorrentFiles';
-import { cloudRequest, CloudArgs } from './Cloud';
+import { cloudRequest } from './Cloud';
 import { Lan } from './Lan';
 import { BackupSources } from './BackupSources';
 import { Updates } from './Updates';
 import { scanBarcode, scanCore } from '@kit.ScanKit';
-import { BusinessError } from '@kit.BasicServicesKit';
-import { asset } from '@kit.AssetStoreKit';
+import { BackupTransport, Args, utf8 } from './BackupTransport';
+import { BackupWork } from './BackupWork';
 import { webview } from '@kit.ArkWeb';
 import { common } from '@kit.AbilityKit';
 import { Downloads } from './Downloads';
@@ -20,53 +24,37 @@ import { bookmarkHead, dotForeground, menuRequest, videoControl } from './Browse
 import { http, connection } from '@kit.NetworkKit';
 import { picker, fileIo as fs } from '@kit.CoreFileKit';
 import { util, buffer } from '@kit.ArkTS';
-import { cryptoFramework } from '@kit.CryptoArchitectureKit';
-
-const CHUNK = 4 * 1024 * 1024;
-interface DirectoryError { errno?: number; error_code?: number }
-interface Args extends CloudArgs {
-  checksum?: string;
-  config?: boolean;
-  includeFolder?: boolean;
-  includeMedia?: boolean;
-  id: string;
-  color?: string;
-  url: string;
-  userAgent?: string;
-  desktop?: boolean;
-  mode: string;
-  name: string;
-  index: number;
-  size: number;
-  append: boolean;
-  body?: string;
-  text?: string;
-  part?: number;
-}
-interface Hashes { hashes: string[]; size: number; digest: string; contentMd5: string }
-
-function utf8(text: string): Uint8Array {
-  return new util.TextEncoder().encodeInto(text);
-}
+import { decoderResource } from './Decoder';
 
 class Bridge {
   camera: Camera = new Camera();
   private torrent: Torrent = new Torrent();
   private torrentFiles: TorrentFiles;
   private backups: BackupSources;
+  private transport: BackupTransport;
+  private work: BackupWork;
   private updates: Updates;
   private lan: Lan;
   downloads: Downloads;
+  private downloadFolder: DownloadFolder;
+  motion: AirMotion;
   media: MediaRanges = new MediaRanges();
+  stream: DriveStream = new DriveStream();
+  library: LibraryPlayback;
 
   private controller: webview.WebviewController;
   private context: common.UIAbilityContext;
   private openPage: (url: string, ua: string, color: string, size: number, desktop: boolean) => void;
   constructor(controller: webview.WebviewController, context: common.UIAbilityContext, openPage: (url: string, ua: string, color: string, size: number, desktop: boolean) => void) {
-    this.backups = new BackupSources(context);
+    this.motion = new AirMotion(controller);
+    this.transport = new BackupTransport(context);
+    this.backups = this.transport.backups;
+    this.work = new BackupWork(context);
     this.lan = new Lan(controller, context);
+    this.library = new LibraryPlayback(controller);
     this.updates = new Updates(context);
-    this.downloads = new Downloads(context);
+    this.downloadFolder = new DownloadFolder(context);
+    this.downloads = new Downloads(context, this.downloadFolder);
     this.torrentFiles = new TorrentFiles(context, this.downloads);
     this.openPage = openPage;
     this.controller = controller;
@@ -103,105 +91,25 @@ class Bridge {
     } finally { client.destroy(); }
   }
 
-  private async block(a: Args, part: number): Promise<Uint8Array> {
-    if (a.text !== undefined) return utf8(a.text).slice(part * CHUNK, (part + 1) * CHUNK);
-    const file = await fs.open(this.source(a.index), fs.OpenMode.READ_ONLY);
-    try {
-      const offset = part * CHUNK;
-      const length = Math.min(CHUNK, (await fs.stat(file.fd)).size - offset);
-      const bytes = new ArrayBuffer(length);
-      if (await fs.read(file.fd, bytes, { offset: offset, length: length }) !== length) throw new Error('read');
-      return new Uint8Array(bytes);
-    } finally { await fs.close(file); }
-  }
-
-  private async hash(a: Args): Promise<Hashes> {
-    const hashes: string[] = [];
-    const content = cryptoFramework.createMd('SHA256');
-    const md5 = cryptoFramework.createMd('MD5');
-    const text = a.text !== undefined ? utf8(a.text) : undefined;
-    const file = text ? undefined : await fs.open(this.source(a.index), fs.OpenMode.READ_ONLY);
-    try {
-      const info = file ? await fs.stat(file.fd) : undefined;
-      const size = info ? info.size : text ? text.byteLength : 0;
-      if (size < 1 || size > CHUNK * 1024) throw new Error('size');
-      for (let offset = 0; offset < size; offset += CHUNK) {
-        const length = Math.min(CHUNK, size - offset);
-        const bytes = text ? text.slice(offset, offset + length) : new Uint8Array(length);
-        if (file && await fs.read(file.fd, bytes.buffer, { offset: offset, length: length }) !== length) {
-          throw new Error('read');
-        }
-        await content.update({ data: bytes });
-        await md5.update({ data: bytes });
-        const md = cryptoFramework.createMd('MD5');
-        await md.update({ data: bytes });
-        hashes.push(buffer.from((await md.digest()).data).toString('hex'));
-      }
-      if (file && info) {
-        const last = await fs.stat(file.fd);
-        if (last.size !== size || last.mtime !== info.mtime || last.ctime !== info.ctime) throw new Error('changed');
-      }
-      return { size: size, hashes: hashes, contentMd5: buffer.from((await md5.digest()).data).toString('hex'),
-        digest: buffer.from((await content.digest()).data).toString('hex') };
-    } finally {
-      if (file) await fs.close(file);
-    }
-  }
-
-  private async request(a: Args): Promise<Object> {
-    if (!/^https:\/\/(openapi|pan|d\.pcs)\.baidu\.com\//.test(a.url)) throw new Error('origin');
-    let body: string | ArrayBuffer = a.body ?? '';
-    let type = 'application/x-www-form-urlencoded';
-    if (a.part !== undefined) {
-      const boundary = util.generateRandomUUID();
-      type = 'multipart/form-data; boundary=' + boundary;
-      const head = utf8('--' + boundary + '\r\nContent-Disposition: form-data; name="file"; filename="part"\r\nContent-Type: application/octet-stream\r\n\r\n');
-      const tail = utf8('\r\n--' + boundary + '--\r\n');
-      const data = await this.block(a, a.part);
-      const md = cryptoFramework.createMd('MD5');
-      await md.update({ data: data });
-      if (buffer.from((await md.digest()).data).toString('hex') !== a.checksum) throw new Error('changed');
-      const bytes = new Uint8Array(head.length + data.length + tail.length);
-      bytes.set(head); bytes.set(data, head.length); bytes.set(tail, head.length + data.length);
-      body = bytes.buffer;
-    }
-    const client = http.createHttp();
-    try {
-      const options: http.HttpRequestOptions = {
-        method: body === '' ? http.RequestMethod.GET : http.RequestMethod.POST,
-        header: { 'User-Agent': 'pan.baidu.com', 'Content-Type': type },
-        expectDataType: http.HttpDataType.STRING,
-        usingCache: false, readTimeout: 60000
-      };
-      if (body !== '') options.extraData = body;
-      const result = await client.request(a.url, options);
-      if (a.url.startsWith('https://openapi.baidu.com/oauth/2.0/token?')) {
-        if (result.responseCode === 429) return JSON.stringify({ error: 'slow_down' });
-        if (result.responseCode === 400) return result.result;
-      }
-      // Let the guarded uploader decide whether to create a missing parent.
-      // A bare HTTP 404, permission denial or unexpected body is never enough.
-      if (a.url.startsWith('https://pan.baidu.com/rest/2.0/xpan/file?') &&
-        [400, 404, 409].includes(result.responseCode) && typeof result.result === 'string') {
-        const error = JSON.parse(result.result) as DirectoryError;
-        const code = error.errno || error.error_code || 0;
-        if ([-9, -8, 31066, 31061].includes(code)) return result.result;
-      }
-      if (result.responseCode !== 200) throw new Error('http');
-      return result.result;
-    } finally { client.destroy(); }
-  }
-
   private async perform(action: string, a: Args): Promise<Object> {
     switch (action) {
+      case 'lanMediaOpen': return this.library.open(a.name, a.size);
+      case 'lanMediaClose': this.library.close(a.id); return true;
+      case 'lanMediaReply': this.library.reply(a.id, a.part ?? -1, a.text ?? ''); return true;
       case 'mediaOpen': return this.media.open(a.url, a.size, a.name);
-      case 'mediaClose': this.media.close(a.id); return true;
-      case 'mediaClear': this.media.clear(); return true;
+      case 'streamOpen': return this.stream.open(a.url);
+      case 'driveText': return driveText(a.url, a.size);
+      case 'mediaClose': this.stream.close(a.id); this.media.close(a.id); return true;
+      case 'mediaClear': this.stream.clear(); this.media.clear(); return true;
+      case 'downloadFolder': return this.downloadFolder.configure(a.mode);
+      case 'openDownloadFolder': return this.downloadFolder.open();
+      case 'storeUpdate': return this.updates.storeUpdate();
       case 'updateVersion': return this.updates.version();
       case 'updateQuery': return this.updates.query(a.mode);
       case 'saveUpdate': return this.updates.save({ name: a.name, url: a.url, size: a.size, checksum: a.checksum });
       case 'updateProgress': return this.updates.progress;
       case 'cancelUpdate': return this.updates.cancel();
+      case 'airMouse': return a.mode === 'start' ? this.motion.start() : this.motion.stop();
       case 'camera': return this.camera.perform(a);
       case 'torrent': return this.torrent.perform(a);
       case 'btFile': return this.torrentFiles.perform(a);
@@ -209,23 +117,7 @@ class Bridge {
       case 'cloudRequest': return cloudRequest(a, a.index < 0 ? this.source(a.index) : '');
       case 'cloudKey':
       case 'credentials': {
-        const attrs: asset.AssetMap = new Map();
-        attrs.set(asset.Tag.ALIAS, utf8(action === 'cloudKey' ? 'autobackup.cloud-key' : 'autobackup.baidu'));
-        if (a.text !== undefined) {
-          attrs.set(asset.Tag.SECRET, utf8(a.text));
-          attrs.set(asset.Tag.CONFLICT_RESOLUTION, asset.ConflictResolution.OVERWRITE);
-          await asset.add(attrs);
-          return true;
-        }
-        attrs.set(asset.Tag.RETURN_TYPE, asset.ReturnType.ALL);
-        try {
-          const records = await asset.query(attrs);
-          if (!records.length) return '{}';
-          return buffer.from(records[0].get(asset.Tag.SECRET) as Uint8Array).toString('utf8');
-        } catch (error) {
-          if ((error as BusinessError).code === asset.ErrorCode.NOT_FOUND) return '{}';
-          throw new Error('asset');
-        }
+        return this.transport.credentials(action, a);
       }
       case 'writeProfile': {
         const config = new picker.DocumentSaveOptions();
@@ -278,10 +170,22 @@ class Bridge {
       case 'backupBegin': return this.backups.begin();
       case 'backupActive': return this.backups.active();
       case 'backupEnd': return this.backups.end();
+      case 'backupQueue': return this.transport.queue(a.id, a.text);
+      case 'autoLibrary': return this.backups.library(a.mode);
+      case 'restoreLibrary': return this.backups.restoreLibrary(a.id);
+      case 'forgetLibrary': return this.backups.forgetLibrary();
+      case 'scheduleWork': return this.work.schedule(a.text ?? '', a.allowMobile === true);
+      case 'workStatus': return this.work.status();
+      case 'stopWorkOnce': return this.work.stopOnce(a.pause === true);
+      case 'workEnter': return this.work.enter('', a.manual === true);
+      case 'workLeave': return this.work.leave();
+      case 'workNotify': return this.work.enableNotifications();
+      case 'workProgress': return this.work.progress(a.done ?? 0, a.total ?? 0);
+      case 'workActive': return this.work.active();
       case 'autoMedia': return this.backups.mediaPicker();
       case 'restoreMedia': return this.backups.restoreMedia(a.id);
       case 'forgetMedia': return this.backups.forgetMedia();
-      case 'scanFolder': return this.backups.scan(a.includeFolder === true, a.includeMedia === true);
+      case 'scanFolder': return this.backups.scan(a.includeFolder === true, a.includeMedia === true, a.includeLibrary === true);
       case 'wifi': {
         const caps = await connection.getNetCapabilities(await connection.getDefaultNet());
         return caps.bearerTypes.includes(connection.NetBearType.BEARER_WIFI) &&
@@ -292,12 +196,12 @@ class Bridge {
       case 'retryDownload': return this.downloads.retry(a.id);
       case 'uuid': return util.generateRandomUUID();
       case 'pick': return this.backups.pick(a.mode, a.append);
-      case 'hash': return this.hash(a);
+      case 'hash': return this.transport.hash(a);
       case 'request':
         if (a.config) return downloadDriveFile(this.context, {
           url: a.url, name: a.name, size: a.size, checksum: a.checksum, config: true
         }, () => {});
-        return this.request(a);
+        return this.transport.request(a);
       case 'save':
         return downloadDriveFile(this.context, { url: a.url, name: a.name, size: a.size, checksum: a.checksum }, (count: number) => {
           this.controller.runJavaScript('globalThis.harmonyTransferProgress?.(' +
@@ -401,7 +305,8 @@ struct Index {
   private selectWebFiles(event: OnShowFileSelectorEvent, local: boolean = false): boolean {
     if (local && event.fileSelector.getAcceptType().includes('image/*')) {
       const photos = new photoAccessHelper.PhotoSelectOptions();
-      photos.MIMEType = photoAccessHelper.PhotoViewMIMETypes.IMAGE_TYPE;
+      photos.MIMEType = event.fileSelector.getAcceptType().includes('video/*') ?
+        photoAccessHelper.PhotoViewMIMETypes.IMAGE_VIDEO_TYPE : photoAccessHelper.PhotoViewMIMETypes.IMAGE_TYPE;
       photos.maxSelectNumber = event.fileSelector.getMode() === FileSelectorMode.FileOpenMultipleMode ? 100 : 1;
       new photoAccessHelper.PhotoViewPicker().select(photos)
         .then((result: photoAccessHelper.PhotoSelectResult) => event.result.handleFileList(result.photoUris))
@@ -421,7 +326,17 @@ struct Index {
     this.y = Math.min(0, Math.max(this.dotSize - this.pageHeight, y));
   }
 
+  private suspendInput(): void {
+    this.bridge.motion.stop();
+    this.controller.runJavaScript("window.dispatchEvent(new Event('harmony-input-stop'))").catch(() => {});
+  }
+
+  onPageHide(): void {
+    this.suspendInput();
+  }
+
   aboutToDisappear(): void {
+    this.bridge.motion.stop();
     this.bridge.camera.stop();
     clearInterval(this.progressTimer);
   }
@@ -453,6 +368,7 @@ struct Index {
       this.menu = false;
       this.x = AppStorage.get<number>('browserX') ?? -12;
       this.y = AppStorage.get<number>('browserY') ?? -130;
+      this.suspendInput();
       this.pageUrl = url;
     });
 
@@ -482,7 +398,8 @@ struct Index {
         .onShowFileSelector((event) => event ? this.selectWebFiles(event, true) : false)
         .onInterceptRequest((event) => {
           if (!event) return null;
-          return this.bridge.media.intercept(event.request);
+          return this.bridge.media.intercept(event.request) ?? this.bridge.library.media.intercept(event.request) ??
+            this.bridge.stream.intercept(event.request) ?? decoderResource(event.request, getContext(this));
         })
         .onScreenCaptureRequest((event) => {
           if (event) this.requestCapture(event.handler);

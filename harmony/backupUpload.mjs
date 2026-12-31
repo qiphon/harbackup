@@ -104,8 +104,14 @@ export function createUploader(native, json, getAccount, revision) {
       // Drain all in-flight requests before reporting failure or reusing the ID.
       for (let start=0; start<needed.length; start+=4) {
         const results = await Promise.allSettled(needed.slice(start,start+4).map(async part => {
-          const result = await send(uploadApi,
+          // Only temporary, idempotent blocks are safe to repeat. Each
+          // attempt re-checks cancellation, network policy and source MD5.
+          const put = () => send(uploadApi,
             {method:'upload',type:'tmpfile',path,uploadid,partseq:part},{...source,part,checksum:hashes[part]})
+          const result = await put().catch(error => {
+            if (error !== '分片传输暂时中断') throw error
+            return put()
+          })
           if (typeof result.md5 !== 'string' || result.md5.toLowerCase() !== hashes[part].toLowerCase())
             throw '分片校验失败'
           sent += length(part)

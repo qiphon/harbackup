@@ -113,7 +113,10 @@ function status(task: Task) {
           <input ref="picker" type="file" accept=".torrent,application/x-bittorrent" @change="selectFile" />
         </label>
         <label>下载子目录（可选）<input v-model="folder" maxlength="80" placeholder="例如 Linux 镜像" /></label>
-        <small v-if="harmony">支持带 Tracker 的 v1 或混合种子，以及带 Tracker 或指定节点的 v1 磁力链接。请保持应用在前台。退出应用后可手动继续下载，导出时子目录名会加到文件名前。</small>
+        <template v-if="harmony">
+          <small>支持 v1、混合种子和 v1 磁力链接。没有 Tracker 和指定节点时，会通过公共 DHT 查找节点，向查询节点公开你的 IP 和种子哈希。私有资源请使用带原始 Tracker 的种子文件。</small>
+          <small>请保持应用在前台。退出应用后可手动继续下载，导出时子目录名会加到文件名前。</small>
+        </template>
         <small v-else>电脑保存在下载目录的 AutoBackup-BT 下，手机保存在应用内，完成后可导出。每个任务使用独立目录。</small>
         <button class="primary" :disabled="!seedName && !link.trim()">开始 BT 下载</button>
       </fieldset>

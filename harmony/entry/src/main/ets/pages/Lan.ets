@@ -5,6 +5,7 @@ import { picker, fileIo as fs } from '@kit.CoreFileKit';
 import { util, buffer } from '@kit.ArkTS';
 import { asset } from '@kit.AssetStoreKit';
 import worker, { MessageEvents } from '@ohos.worker';
+import { LanLibrary } from './LanLibrary';
 import { LanArgs, LanEvent, LanJob, LanReply, privateIp } from './LanProtocol';
 
 interface Pending {
@@ -50,6 +51,7 @@ export class Lan {
   private idle: Map<string, number> = new Map();
   private pending: number = 0;
   private epoch: number = 0;
+  private library?: LanLibrary;
   private cleanup: Promise<void>;
 
   constructor(controller: webview.WebviewController, context: common.UIAbilityContext) {
@@ -380,6 +382,10 @@ export class Lan {
 
   async perform(input: Object): Promise<Object> {
     const a = input as LanArgs;
+    if (a.op.startsWith('library')) {
+      if (!this.library) this.library = new LanLibrary(this.context);
+      return this.library.perform(input);
+    }
     switch (a.op) {
       case 'interfaces': return this.adapters();
       case 'start': return this.start(a.ip, a.data, a.name);

@@ -2,7 +2,7 @@
 // Keep external URLs disconnected, with only the app's native bridge simulated.
 import { readFileSync } from 'node:fs'
 import { strict as assert } from 'node:assert'
-import { SourceTextModule } from 'node:vm'
+import { createContext, SourceTextModule } from 'node:vm'
 import { JSDOM } from 'jsdom'
 
 const html=readFileSync('harmony/entry/src/main/resources/rawfile/index.html','utf8')
@@ -85,3 +85,42 @@ try {
   assert.deepEqual(errors,[])
   console.log('ArkWeb offline payload mounted with cloud targets, LAN, BT, downloads and updates')
 } finally {window.close()}
+
+// Exercise the exact module shipped with BackupExtension in a fresh runtime
+// without DOM, storage, Node helpers or a foreground controller.
+const job = new SourceTextModule(readFileSync('harmony/entry/src/main/ets/pages/BackgroundJob.js','utf8'),
+  {context:createContext({})})
+await job.link(()=>{throw Error('scheduled backups must run without external imports')})
+await job.evaluate()
+const sent=[], queue=new Map(), hash='a'.repeat(32)
+const summary=await job.namespace.runScheduledBackup(
+  JSON.stringify({folder:'测试/相册',libraryId:'private',mode:'both'}),false,async(action,payload)=>{
+    const a=JSON.parse(payload)
+    switch(action) {
+      case 'credentials': return JSON.stringify({access_token:'offline'})
+      case 'restoreLibrary': return 'both'
+      case 'wifi': case 'workActive': case 'workEnter': case 'workLeave': case 'workProgress': return true
+      case 'scanFolder': return [{name:'样本.mp4',index:-1,key:'c'.repeat(64)}]
+      case 'hash': return {size:3,hashes:[hash],digest:'b'.repeat(64)}
+      case 'uploadCheckpoint': return ''
+      case 'backupQueue':
+        if (a.text===undefined) return queue.get(a.id) || ''
+        if (a.text) queue.set(a.id,a.text)
+        else queue.delete(a.id)
+        return ''
+      case 'request': {
+        const method=new URL(a.url).searchParams.get('method')
+        sent.push(method)
+        if (method==='list') return '{"list":[]}'
+        if (method==='precreate') return '{"uploadid":"id","block_list":[0]}'
+        if (method==='upload') return JSON.stringify({md5:a.checksum})
+        if (method==='create') return '{"errno":0,"size":3}'
+      }
+    }
+    throw Error('Unexpected background action '+action)
+  })
+assert.deepEqual(sent,['list','precreate','upload','create'])
+assert.ok(summary.lastUpload && summary.lastCheck)
+assert.equal(summary.pending,0)
+assert.equal(queue.size,0)
+console.log('Verified scheduled album scan and multipart upload without ArkWeb (simulated storage and network)')

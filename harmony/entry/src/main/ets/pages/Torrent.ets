@@ -11,6 +11,8 @@ interface TorrentInput {
   url: string;
   data: string;
   announce: string;
+  node: string;
+  transaction: string;
 }
 
 const base64 = new util.Base64Helper();
@@ -158,6 +160,75 @@ async function udpTracker(a: TorrentInput): Promise<string> {
   } finally { await channel.close().catch(() => {}); }
 }
 
+// BEP 5/43: construct just a read-only get_peers request, never arbitrary UDP
+// payloads. The public bootstrap list must match the one in btProtocol.mjs.
+function dhtPacket(a: TorrentInput): Uint8Array {
+  const routers = ['router.bittorrent.com', 'router.utorrent.com', 'dht.transmissionbt.com'];
+  if (!publicV4(a.host) && !(routers.includes(a.host) && a.port === 6881)) throw new Error('endpoint');
+  const node = decode(a.node, 20);
+  const tx = decode(a.transaction, 4);
+  if (node.length !== 20 || tx.length !== 4) throw new Error('transaction');
+  const hash = new Uint8Array(20);
+  for (let i = 0; i < hash.length; i++) hash[i] = Number.parseInt(a.id.slice(i * 2, i * 2 + 2), 16);
+  const encoder = new util.TextEncoder();
+  const parts: Uint8Array[] = [
+    encoder.encodeInto('d1:ad2:id20:'), node, encoder.encodeInto('9:info_hash20:'), hash,
+    encoder.encodeInto('e1:q9:get_peers2:roi1e1:t4:'), tx, encoder.encodeInto('1:y1:qe')
+  ];
+  let size = 0;
+  for (const part of parts) size += part.length;
+  const packet = new Uint8Array(size);
+  let offset = 0;
+  for (const part of parts) {
+    packet.set(part, offset);
+    offset += part.length;
+  }
+  return packet;
+}
+
+class DhtQuery {
+  private channel?: socket.UDPSocket;
+  private cancelled: boolean = false;
+  private abort?: () => void;
+
+  cancel(): void {
+    this.cancelled = true;
+    this.abort?.();
+  }
+
+  private async send(a: TorrentInput, packet: Uint8Array, reply: (data: string) => void): Promise<void> {
+    const ip = await resolveTracker(a.host, a.port);
+    if (this.cancelled) return;
+    const channel = socket.constructUDPSocketInstance();
+    this.channel = channel;
+    await channel.bind({address:'0.0.0.0',port:0});
+    if (this.cancelled) return;
+    channel.on('error', () => this.cancel());
+    channel.on('message', (event: socket.SocketMessageInfo) => {
+      if (this.cancelled || event.remoteInfo.address !== ip || event.remoteInfo.port !== a.port) return;
+      if (event.message.byteLength < 30 || event.message.byteLength > 4096) return;
+      // The bencode decoder also matches the transaction before using any address.
+      reply(base64.encodeToStringSync(new Uint8Array(event.message)));
+    });
+    await channel.send({ address: { address: ip, port: a.port }, data: packet.buffer });
+  }
+
+  async run(a: TorrentInput): Promise<string> {
+    const packet = dhtPacket(a);
+    const result = new Promise<string>((resolve, reject) => {
+      this.abort = () => reject(new Error('cancelled'));
+      this.send(a, packet, (data: string) => resolve(data)).catch(() => reject(new Error('udp')));
+    });
+    try {
+      return await deadline(result, 2500);
+    } finally {
+      this.cancelled = true;
+      this.abort = undefined;
+      this.channel?.close().catch(() => {});
+    }
+  }
+}
+
 // Shared bounded byte queue. Torrent and camera callers independently enforce
 // their public and private destination policies before opening a socket.
 export class TcpPeer {
@@ -225,6 +296,7 @@ export class TcpPeer {
 export class Torrent {
   private peers: Map<string, TcpPeer> = new Map();
   private trackers: number = 0;
+  private queries: Map<string, Set<DhtQuery>> = new Map();
 
   async perform(input: Object): Promise<Object> {
     const a = input as TorrentInput;
@@ -239,9 +311,23 @@ export class Torrent {
     if (typeof a.id !== 'string' || !/^[0-9a-f]{40}$/.test(a.id)) throw new Error('id');
     const existing = this.peers.get(a.id);
     if (a.op === 'close') {
+      this.queries.get(a.id)?.forEach((query: DhtQuery) => query.cancel());
       this.peers.delete(a.id);
       existing?.close();
       return true;
+    }
+    if (a.op === 'dht') {
+      const pending = this.queries.get(a.id) ?? new Set<DhtQuery>();
+      if (existing || pending.size >= 3 || (!pending.size && this.queries.size >= 3)) throw new Error('busy');
+      const query = new DhtQuery();
+      pending.add(query);
+      this.queries.set(a.id, pending);
+      try {
+        return await query.run(a);
+      } finally {
+        pending.delete(query);
+        if (!pending.size) this.queries.delete(a.id);
+      }
     }
     if (a.op === 'connect') {
       if (!publicV4(a.ip) || !portAllowed(a.port) || this.peers.size >= 16 || existing) throw new Error('endpoint');

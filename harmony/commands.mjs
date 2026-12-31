@@ -1,3 +1,5 @@
+import { mutation } from './driveManagement.mjs'
+import { isDriveText } from '../src/driveText.ts'
 import { createDownloads } from './bt.mjs'
 import { bookmarkTitle } from './browser.mjs'
 import { browserAddress } from '../src/bookmarkStore.ts'
@@ -46,7 +48,7 @@ function knownDevices(list=[]) {
 function thumbUrl(meta,item) {
   if(String(meta?.fs_id)!==item.id || meta.isdir!==0 ||
      meta.path!==(item.dir==='/'?'':item.dir)+'/'+item.name) throw '缩略图信息无效'
-  for(const key of ['url1','url2','url3','url0']) {
+  for(const key of ['url2','url3','url1','url0']) {
     try {
       const url=new URL(link(meta.thumbs[key]))
       url.protocol='https:'
@@ -55,21 +57,24 @@ function thumbUrl(meta,item) {
   }
   throw '没有可用缩略图'
 }
-export function createCommands(native, storage = globalThis.localStorage) {
+export function createCommands(native, storage = globalThis.localStorage, worker = false) {
   let account = {}, pending, generation = 0
   const files = new Map()
   const thumbnails = new Map()
+  const thumbHints = new Map()
   let thumbBytes=0
   let mediaTicket, openAttempt=0
   function invalidate(id) {
     const cached=thumbnails.get(id)
     if (cached) thumbBytes-=cached.bytes.byteLength
     thumbnails.delete(id)
+    thumbHints.delete(files.get(id))
     files.delete(id)
   }
   function resetSession() {
     files.clear()
     thumbnails.clear()
+    thumbHints.clear()
     thumbBytes=0
     clearTransfers()
     openAttempt++
@@ -128,6 +133,17 @@ export function createCommands(native, storage = globalThis.localStorage) {
     const rev=generation
     if (refresh?.rev===rev) return refresh.result
     const result=(async()=>{
+      const expected=JSON.stringify(account)
+      // A separate extension can rotate tokens while ArkWeb is suspended.
+      const rotated = async () => {
+        const latest=JSON.parse(await native('credentials',{}))
+        if (rev!==generation) throw '账号已切换'
+        if (JSON.stringify(latest)===expected) return false
+        if (worker || latest.appKey!==account.appKey || !latest.access_token ||
+            !(latest.expires>Date.now()+60000)) throw renewalFailed
+        account=latest
+        return true
+      }
       if (account.refresh_token) {
         let reply
         try {
@@ -136,31 +152,37 @@ export function createCommands(native, storage = globalThis.localStorage) {
         } catch { /* A network failure is not a revocation. */ }
         if (rev!==generation) throw '账号已切换'
         if (reply?.access_token) {
-          await persist(credentials(account,reply))
+          try { await persist(credentials(account,reply),expected) }
+          catch (error) { if (!await rotated()) throw error }
           return
         }
+        if (await rotated()) return
         if (!['invalid_grant','expired_token','invalid_client','invalid_refresh_token'].includes(reply?.error)) {
           if (account.expires>Date.now()) return
           throw renewalFailed
         }
       } else if (account.expires>Date.now()) return
+      // A failed background grant must never clear credentials or sources.
+      if (worker) throw renewalFailed
       const saved={appKey:account.appKey,secretKey:account.secretKey}
+      await persist(saved,expected)
+      if (rev!==generation) throw '账号已切换'
       generation++
       account=saved
       authError='百度网盘授权已失效，请重新授权。'
       resetSession()
-      await Promise.all([cloud.pauseAll(),persist(saved)])
+      await cloud.pauseAll()
       throw '百度网盘授权已失效，请重新授权。'
     })()
     refresh={rev,result}
     try { await result } finally { if(refresh?.result===result) refresh=undefined }
   }
-  async function persist(next) {
+  async function persist(next,expected) {
     const rev=generation
     // A late token write must never restore a signed-out account.
     const job = writes.then(async () => {
       if (generation !== rev) throw '账号已切换'
-      await native('credentials',{text:JSON.stringify(next)})
+      if (await native('credentials',{text:JSON.stringify(next),expected})===false) throw renewalFailed
     })
     writes = job.catch(()=>{})
     await job
@@ -168,6 +190,7 @@ export function createCommands(native, storage = globalThis.localStorage) {
   }
   async function json(url, params, options = {}, polling=false) {
     const text = await native('request', { url:url+'?'+form(params), ...options })
+    if (options.part!=null && text==='retry-part') throw '分片传输暂时中断'
     const data = JSON.parse(text.replace(/"fs_id"\s*:\s*(\d+)/g,'"fs_id":"$1"'))
     if (polling && data.error) return data
     if ((data.errno || data.error_code) && [data.errmsg,data.error_msg,data.error_description,data.error]
@@ -190,7 +213,7 @@ export function createCommands(native, storage = globalThis.localStorage) {
     if (generation !== rev) throw '账号已切换'
     return result
   }
-  async function list(dir, start=0, forUpload=false, guard) {
+  async function list(dir, start=0, forUpload=false, guard, browse=false) {
     if (typeof dir!=='string' || !dir.startsWith('/') ||
         (dir!=='/' && !dir.slice(1).split('/').every(validSegment)) ||
         !Number.isSafeInteger(start) || start<0) throw '网盘目录或分页位置无效'
@@ -200,11 +223,12 @@ export function createCommands(native, storage = globalThis.localStorage) {
       if (generation!==rev) throw '账号已切换'
       return disk(...args)
     }
-    const page = () => send(api+'file',{method:'list',dir,start,limit:100,order:'time',desc:1})
+    const page = () => send(api+'file',{method:'list',dir,start,limit:100,order:'time',desc:1,...(browse ? {web:'web'} : {})})
     const data = forUpload && start===0 ? await withDirectory(send,dir,page) : await page()
     if (generation!==rev) throw '账号已切换'
     if (!Array.isArray(data.list)) throw '无法核对网盘目录，请重试。'
     const items = []
+    if (browse) thumbHints.clear()
     for (const f of data.list) {
       const name=f.server_filename??f.path?.split('/').pop()
       if (!/^[1-9]\d*$/.test(f.fs_id) || typeof name!=='string' || !validSegment(name) ||
@@ -217,6 +241,12 @@ export function createCommands(native, storage = globalThis.localStorage) {
       if (previous && (previous.dir!==dir || previous.name!==item.name || previous.size!==item.size ||
         previous.modified!==item.modified || previous.md5!==f.md5 || previous.folder!==item.folder)) invalidate(item.id)
       if (!files.has(item.id)) files.set(item.id, {...item,dir,md5:f.md5})
+      // Never pass signed thumbnail links to the view or persist them.
+      if (browse && !item.folder && f.thumbs && thumbHints.size<100) {
+        const record = files.get(item.id)
+        try { thumbHints.set(record,{url:thumbUrl(f,record),account,until:Date.now()+120000}) }
+        catch { /* filemetas can supply a new thumbnail. */ }
+      }
       items.push(item)
     }
     return {items,more:data.list.length===100}
@@ -255,6 +285,10 @@ export function createCommands(native, storage = globalThis.localStorage) {
       case 'copy_lan_text': return native('copyText',{text:a.text})
       case 'bt_tasks': return downloads(a)
       case 'transfer_list': return transfers(native,downloads)
+      case 'air_mouse': return native('airMouse',{mode:a.mode})
+      case 'store_update': return native('storeUpdate')
+      case 'browser_download_folder': return native('downloadFolder',{mode:a.mode})
+      case 'open_download_folder': return native('openDownloadFolder')
       case 'update_info': return updates.info()
       case 'check_update': return updates.check(a.actions)
       case 'install_update': return updates.save(a.build)
@@ -322,8 +356,17 @@ export function createCommands(native, storage = globalThis.localStorage) {
           }
         }
         const rev=generation
-        const result=await disk(api+'multimedia',{method:'filemetas',fsids:'['+item.id+']',thumb:1})
-        const encoded=await native('thumbnail',{url:thumbUrl(result.list[0],item)})
+        const hint=thumbHints.get(item)
+        thumbHints.delete(item)
+        let encoded
+        if (hint && hint.account===account && hint.until>Date.now()) {
+          encoded=await native('thumbnail',{url:hint.url}).catch(()=>null)
+          if (rev!==generation || files.get(a.id)!==item) throw '请刷新目录'
+        }
+        if (!encoded) {
+          const result=await disk(api+'multimedia',{method:'filemetas',fsids:'['+item.id+']',thumb:1})
+          encoded=await native('thumbnail',{url:thumbUrl(result.list[0],item)})
+        }
         if (rev!==generation || files.get(a.id)!==item || encoded.length>699052) throw '缩略图无效'
         const bytes=Uint8Array.from(atob(encoded),c=>c.charCodeAt(0))
         if(bytes.length>524288) throw '缩略图过大'
@@ -338,7 +381,7 @@ export function createCommands(native, storage = globalThis.localStorage) {
         }
         return bytes.buffer
       }
-      case 'drive_list': return list(a.directory,a.offset)
+      case 'drive_list': return list(a.directory,a.offset,false,undefined,true)
       case 'list_file_backups': {
         const {items,more}=await list(directory(a.folder),a.offset,a.forUpload===true,guard)
         const visible=items.filter(f=>!f.folder && !f.archivedName)
@@ -347,9 +390,23 @@ export function createCommands(native, storage = globalThis.localStorage) {
         return {files:entries,names:visible.filter(f=>!f.name.startsWith('autobackup-config-')).map(f=>originalName(f.name)),has_more:more,
           versions:items.filter(f=>!f.folder && f.name.startsWith('autobackup-file-')).map(f=>revisionKey(f.name,f.size))}
       }
+      case 'drive_manage':
       case 'drive_archive':
       case 'drive_restore':
       case 'drive_delete': {
+        const change = command==='drive_manage' ? mutation(a.request) : null
+        if (change?.action==='mkdir') {
+          try {
+            const created = await disk(api+'file',{method:'create'},
+              {body:form({path:change.path,size:0,isdir:1,rtype:0,block_list:'[]'})})
+            if (created.path!==change.path || created.isdir!==1) throw '新建目录失败，请刷新后检查。'
+          } catch (error) {
+            if ([-8,31061].includes(error?.code)) throw '同名文件或文件夹已存在。'
+            throw error
+          }
+          return
+        }
+        if (change) a = a.request
         const item = files.get(a.id)
         if (!item || item.dir !== a.directory || item.name !== a.name || item.folder !== a.folder ||
             !item.dir.startsWith('/') || !item.name || /[\\/]/.test(item.name) ||
@@ -359,7 +416,7 @@ export function createCommands(native, storage = globalThis.localStorage) {
         const rev=generation
         const renamed = command==='drive_restore' ? item.archivedName :
           command==='drive_archive' && !item.archivedName ? 'HarBackup-trash-'+Date.now()+'-'+item.name : null
-        if (command!=='drive_delete' && (!renamed || ['.','..'].includes(renamed) ||
+        if (!change && command!=='drive_delete' && (!renamed || ['.','..'].includes(renamed) ||
             new TextEncoder().encode(renamed).length>255)) throw '无法安全重命名，请检查文件名长度。'
         // Filemanager accepts paths, so verify the selected remote identity immediately before mutation.
         const meta = await disk(api+'multimedia',{method:'filemetas',fsids:'['+item.id+']'})
@@ -372,12 +429,35 @@ export function createCommands(native, storage = globalThis.localStorage) {
           invalidate(item.id)
           throw '云端文件已变化，操作已取消，请刷新目录。'
         }
-        const filelist = JSON.stringify(renamed ? [{path,newname:renamed}] : [path])
-        const result = await disk(api+'file',{method:'filemanager',opera:renamed?'rename':'delete'},
-          {body:form({async:0,ondup:'fail',filelist})})
-        if (result.errno!==0 || result.info?.some(row=>row.errno!==0)) throw '操作失败，请检查同名文件后刷新目录。'
-        invalidate(item.id)
+        const filelist = JSON.stringify([change?.entry ?? (renamed ? {path,newname:renamed} : path)])
+        const opera = change?.action ?? (renamed ? 'rename' : 'delete')
+        try {
+          const result = await disk(api+'file',{method:'filemanager',opera},
+            {body:form({async:0,ondup:'fail',filelist})})
+          if (result.errno!==0 || ((change || command==='drive_delete' || result.info!=null) &&
+              (!Array.isArray(result.info) || result.info.length!==1 || result.info[0]?.errno!==0)))
+            throw '操作失败，请检查同名文件后刷新目录。'
+        } catch (error) {
+          if ([-8,31061].includes(error?.code)) throw '同名文件或文件夹已存在。'
+          throw error
+        }
+        if (opera!=='copy') {
+          invalidate(item.id)
+          if (item.folder) for (const child of files.values())
+            if (child.dir===path || child.dir.startsWith(path+'/')) invalidate(child.id)
+        }
         return
+      }
+      case 'drive_text': {
+        const item=files.get(a.id)
+        if (!item || !isDriveText(originalName(item.name)) || item.folder || a.directory!==item.dir) throw '请重新选择文本文件。'
+        if (!item.size) return new ArrayBuffer(0)
+        const {url,size}=await download(a)
+        const text=await native('driveText',{url,size})
+        if (files.get(a.id)!==item || typeof text!=='string' || text.length>1398104) throw '文本读取失败，请刷新目录。'
+        const binary=atob(text)
+        if (binary.length!==Math.min(size,1048577)) throw '文本内容不完整。'
+        return Uint8Array.from(binary,c=>c.charCodeAt(0)).buffer
       }
       case 'drive_preview': {
         const attempt=++openAttempt
@@ -386,7 +466,20 @@ export function createCommands(native, storage = globalThis.localStorage) {
         const photo=isPhoto(file.name)
         if (!file.size || (photo && file.size>32*1024*1024)) throw '空文件或图片超过 32 MiB，请下载后查看。'
         if (!photo && !/\.(mp4|m4v|mov|webm|ogv|mkv|3gp|mp3|m4a|aac|wav|flac|ogg|oga|opus|weba)$/i.test(file.name.trimEnd())) throw '格式不支持预览'
-        if (!a.direct && !photo && file.size>1048576) {
+        if (!a.direct && ['480','720'].includes(a.quality) && /\.(mp4|m4v|mov|webm|ogv|mkv|3gp)$/i.test(file.name.trimEnd())) {
+          const url='https://pcs.baidu.com/rest/2.0/pcs/file?'+form({method:'streaming',
+            access_token:account.access_token,path:pathFor(a.directory,file.name),type:'M3U8_AUTO_'+a.quality})
+          const ticket=await native('streamOpen',{url}).catch(()=>null)
+          if (attempt!==openAttempt) {
+            if (ticket) await native('mediaClose',{id:ticket}).catch(()=>{})
+            throw '预览已取消'
+          }
+          if (typeof ticket==='string' && ticket.startsWith('https://harbackup.invalid/hls/')) {
+            mediaTicket=ticket
+            return {ticket,url:ticket,hls:true}
+          }
+        }
+        if (!a.direct && !photo && (file.size>1048576 || /\.(mkv|mov|webm|ogv|3gp)$/i.test(file.name))) {
           const ticket=await native('mediaOpen',file).catch(()=>null)
           if (typeof ticket==='string' && ticket.startsWith('https://harbackup.invalid/')) {
             if (attempt!==openAttempt) {
@@ -549,7 +642,7 @@ export function createCommands(native, storage = globalThis.localStorage) {
         await persist(data.login)
         if (generation!==rev+1) throw '账号已切换'
         data.apply()
-        return {done:true,folder:data.folder,scopes:data.scopes,mode:'off',hasLogin:!!account.access_token}
+        return {done:true,folder:data.folder,scopes:data.scopes,mode:data.mode ?? 'off',hasLogin:!!account.access_token}
       }
       case 'plugin:app|exit': return native('exit')
       default: throw '此功能尚未适配鸿蒙'

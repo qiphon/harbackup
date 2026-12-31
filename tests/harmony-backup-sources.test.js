@@ -1,4 +1,5 @@
 import { readFileSync } from 'node:fs'
+import { createHash } from 'node:crypto'
 import { runInNewContext } from 'node:vm'
 import { expect, it, vi } from 'vitest'
 import ts from 'typescript'
@@ -20,14 +21,25 @@ function setup() {
   }
   const manager = {on:vi.fn(),off:vi.fn(),startBackgroundRunning:vi.fn(),stopBackgroundRunning:vi.fn(),
     BackgroundMode:{DATA_TRANSFER:1}}
+  const shares = new Map()
+  const album = { requestAlbum:vi.fn(async()=>true),albumGranted:vi.fn(()=>true),albumPage:vi.fn() }
   const modules = {
+    './Album':album,
+    '@kit.CryptoArchitectureKit':{cryptoFramework:{createMd:()=>{
+      const hash=createHash('sha256')
+      return { updateSync:({data})=>hash.update(data), digestSync:()=>({data:hash.digest()}) }
+    }}},
+
     '@kit.AbilityKit':{wantAgent:{OperationType:{START_ABILITY:1},WantAgentFlags:{UPDATE_PRESENT_FLAG:2},
       getWantAgent:vi.fn(async()=>({}))}},
-    '@kit.ArkData':{preferences:{getPreferencesSync:()=>({
+    '@kit.ArkData':{preferences:{getPreferencesSync:(_,{name})=>name==='lanLibrary'?{
+      getAllSync:()=>Object.fromEntries(shares), getSync:key=>shares.get(key)
+    }:({
       getSync:(key,fallback)=>store.get(key)??fallback,deleteSync:key=>store.delete(key),
       putSync:(key,value)=>store.set(key,value),flush:vi.fn()
     })}},
-    '@kit.ArkTS':{util:{generateRandomUUID:()=> 'opaque'}},
+    '@kit.ArkTS':{buffer:Buffer,util:{generateRandomUUID:()=> 'opaque',
+      TextEncoder:class {encodeInto(s){return new TextEncoder().encode(s)}}}},
     '@kit.CoreFileKit':{
       fileUri:{FileUri:class {constructor(uri){this.path=new URL(uri).pathname}}},
       fileIo:{listFile,lstat},fileShare:permissions,picker:{
@@ -43,7 +55,7 @@ function setup() {
   }
   runInNewContext(outputText,{exports,require:name=>modules[name]})
   const create = ()=>new exports.BackupSources({abilityInfo:{bundleName:'test',name:'EntryAbility'}})
-  return {sources:create(),create,store,media,select,listFile,lstat,files,permissions,manager}
+  return {sources:create(),create,store,media,select,listFile,lstat,files,permissions,manager,album,shares}
 }
 
 it('reuses stable directory names and relists only modified subdirectories while checking all files',async()=>{
@@ -126,4 +138,49 @@ it('bounds native upload checkpoints and reacts to the system cancelling active 
   await sources.begin()
   await sources.end()
   expect(manager.stopBackgroundRunning).toHaveBeenCalledOnce()
+})
+
+it('tracks live album pages independently of picker grants and restores only an authorized scope',async()=>{
+  const {sources,create,album}=setup()
+  await sources.mediaPicker()
+  const grant=await sources.library('both')
+  const restored=create()
+  expect(restored.restoreLibrary('different')).toBe('')
+  expect(restored.restoreLibrary(grant.id)).toBe('both')
+  expect(restored.restoreMedia('opaque')).toBe('2')
+  const first={path:'file:///camera/1.jpg',name:'1.jpg'}
+  const next={path:'file:///camera/3.mp4',name:'3.mp4'}
+  album.albumPage.mockResolvedValueOnce({items:[first],next:250}).mockResolvedValueOnce({items:[next],next:null})
+  const items=await restored.scan(false,true,true)
+  expect(items.map(row=>row.name)).toEqual(['1.jpg','2.mp4','3.mp4'])
+  expect(items.every(row=>/^[0-9a-f]{64}$/.test(row.key))).toBe(true)
+  expect(JSON.stringify(items)).not.toContain('/camera')
+  expect(album.albumPage).toHaveBeenLastCalledWith(expect.anything(),'both',250,250)
+  album.albumPage.mockResolvedValueOnce({items:[next],next:null})
+  const repeated=await restored.scan(false,false,true)
+  expect(repeated[0].key).toBe(items[2].key)
+  expect(repeated[0].index).not.toBe(items[2].index)
+  album.albumGranted.mockReturnValue(false)
+  expect(create().restoreLibrary(grant.id)).toBe('')
+  expect(album.requestAlbum).toHaveBeenCalledOnce()
+  await restored.forgetLibrary()
+  expect(create().restoreMedia('opaque')).toBe('2')
+  expect(()=>restored.source(repeated[0].index)).toThrow()
+})
+
+it('never revokes a persisted folder grant still used by LAN sharing',async()=>{
+  const {sources,permissions,shares}=setup()
+  await sources.folder()
+  shares.set('key',JSON.stringify({uri:'file:///backup'}))
+  await sources.forget()
+  expect(permissions.deactivatePermission).not.toHaveBeenCalled()
+  expect(permissions.revokePermission).not.toHaveBeenCalled()
+})
+
+it('refuses album scanning after a revoked grant and never requests it in the background',async()=>{
+  const {sources,album}=setup()
+  album.requestAlbum.mockResolvedValue(false)
+  await expect(sources.library('images')).rejects.toThrow('permission')
+  await expect(sources.library('unknown')).rejects.toThrow('mode')
+  expect(album.requestAlbum).toHaveBeenCalledOnce()
 })

@@ -12,8 +12,17 @@ const info=join(enc('d6:lengthi5e4:name5:a.txt12:piece lengthi5e6:pieces20:'),sh
 const tracker='https://example.org/announce'
 const seed=join(enc('d8:announce'+tracker.length+':'+tracker+'4:info'),info,enc('e'))
 const magnet='magnet:?xt=urn:btih:'+bytesToHex(sha1(info))+'&x.pe=1.2.3.4:7000'
+const bare=magnet.split('&')[0]
+const plainSeed=join(enc('d4:info'),info,enc('e'))
+const privateInfo=join(info.slice(0,-1),enc('7:privatei1ee'))
+const publicPeer=Uint8Array.of(1,2,3,4,27,88)
+const localPeer=Uint8Array.of(192,168,0,1,27,88)
+function response(a,body,node=new Uint8Array(20)) {
+  return base64(join(enc('d1:rd2:id20:'),node,body,enc('e1:t4:'),binary(a.transaction),enc('1:y1:re')))
+}
+const values=join(enc('6:valuesl6:'),localPeer,enc('6:'),publicPeer,enc('e'))
 
-function simulator(corrupt=false) {
+function simulator(corrupt=false,metadata=info) {
   const peers=base64(join(enc('d5:peers6:'),Uint8Array.of(1,2,3,4,27,88),enc('e')))
   const files=new Map(), queue=[]
   const native=vi.fn(async (action,a)=>{
@@ -29,9 +38,9 @@ function simulator(corrupt=false) {
       if (bytes[0]===19) {
         queue.push(bytes.slice(0,10),join(bytes.slice(10),msg(1)))
       } else if (bytes[4]===20 && bytes[5]===0) {
-        queue.push(msg(20,Uint8Array.of(0),enc('d1:md11:ut_metadatai3ee13:metadata_sizei'+info.length+'ee')))
+        queue.push(msg(20,Uint8Array.of(0),enc('d1:md11:ut_metadatai3ee13:metadata_sizei'+metadata.length+'ee')))
       } else if (bytes[4]===20 && bytes[5]===3) {
-        queue.push(msg(20,Uint8Array.of(1),enc('d8:msg_typei1e5:piecei0ee'),info))
+        queue.push(msg(20,Uint8Array.of(1),enc('d8:msg_typei1e5:piecei0ee'),metadata))
       } else if (bytes[4]===6) {
         queue.push(msg(7,int(0),int(0),corrupt?enc('HELLO'):payload))
       }
@@ -50,7 +59,83 @@ it('keeps exact info hashes and bounds metadata and path components',()=>{
   expect(source(magnet).peers).toEqual([{ip:'1.2.3.4',port:7000}])
   for (const bad of ['i-0e','d1:ai0e1:ai1ee','5:x','l'.repeat(100)+'e'.repeat(100)]) expect(()=>parse(enc(bad))).toThrow()
   for(const bad of ['..','/x','a\\b','a\0b','x.']) expect(()=>part(bad)).toThrow()
-  expect(()=>source(magnet.split('&')[0])).toThrow()
+  expect(()=>source(bare+'&tr=invalid')).toThrow()
+  expect(()=>source(bare+'&x.pe=invalid')).toThrow()
+})
+
+it.each([{input:bare},{input:plainSeed}])('downloads a trackerless source via only public DHT referrals and verifies the piece',async({input})=>{
+  const {native}=simulator(), src=source(input), task={done:0,total:src.meta?.total||0}
+  const queries=[], connects=[], chunks=[]
+  const nearest=src.hash
+  const far=Uint8Array.from(nearest,b=>255-b)
+  const referrals=join(enc('5:nodes104:'),far,Uint8Array.of(1,1,1,1,26,225),
+    nearest,localPeer,nearest,Uint8Array.of(8,8,8,8,26,225),nearest,Uint8Array.of(8,8,8,8,26,225))
+  await transfer(async(op,a)=>{
+    if (op==='dht') {
+      queries.push(a)
+      if (a.host==='8.8.8.8') return response(a,values,nearest)
+      if (a.host==='1.1.1.1') throw Error('offline')
+      return response(a,referrals)
+    }
+    if (op==='connect') connects.push(a)
+    return native('torrent',{op,...a})
+  },src,task,async bytes=>{task.done+=bytes.length;chunks.push(bytes)},()=>true)
+  expect(chunks).toEqual([payload])
+  expect(queries.map(a=>a.host)).toEqual(['router.bittorrent.com','router.utorrent.com','dht.transmissionbt.com','8.8.8.8','1.1.1.1'])
+  expect(new Set(queries.map(a=>a.node)).size).toBe(1)
+  expect(connects).toEqual([{ip:'1.2.3.4',port:7000}])
+})
+
+it('ignores spoofed transactions, malformed packets and non-public nodes',async()=>{
+  const call=vi.fn(async(op,a)=>{
+    if (a.host==='router.bittorrent.com') return response(a,join(enc('5:nodes26:'),new Uint8Array(20),localPeer))
+    if (a.host==='router.utorrent.com') return response({...a,transaction:base64(Uint8Array.of(1))},values)
+    return response(a,join(enc('5:nodes1:x'),values))
+  })
+  await expect(transfer(call,source(bare),{},vi.fn(),()=>true)).rejects.toThrow('DHT')
+  expect(call.mock.calls.map(([op])=>op)).toEqual(['dht','dht','dht'])
+})
+
+it('caps lookup traffic, including repeated malicious referrals, and stops immediately on cancellation',async()=>{
+  let index=1,active=true
+  const call=vi.fn(async(op,a)=>{
+    const nodes=[]
+    for (let j=0;j<5;j++) nodes.push(new Uint8Array(20),Uint8Array.of(8,8,8,index++,26,225))
+    return response(a,join(enc('5:nodes130:'),...nodes))
+  })
+  await expect(transfer(call,source(bare),{},vi.fn(),()=>active)).rejects.toThrow('DHT')
+  expect(call).toHaveBeenCalledTimes(30)
+  const stop=vi.fn(async(op,a)=>{active=false;return response(a,values)})
+  await transfer(stop,source(bare),{},vi.fn(),()=>active)
+  expect(stop.mock.calls.every(([op])=>op==='dht')).toBe(true)
+  expect(stop.mock.calls.length).toBeLessThanOrEqual(3)
+})
+
+it('never falls back to DHT for private seeds, supplied peers or failing trackers',async()=>{
+  expect(()=>source(join(enc('d4:info'),privateInfo,enc('e')))).toThrow('私有')
+  const privateSeed=join(enc('d8:announce'+tracker.length+':'+tracker+'4:info'),privateInfo,enc('e'))
+  for (const input of [privateSeed,seed,magnet]) {
+    const call=vi.fn(async()=>{throw Error('offline')})
+    await expect(transfer(call,source(input),{},vi.fn(),()=>true)).rejects.toBeTruthy()
+    expect(call.mock.calls.some(([op])=>op==='dht')).toBe(false)
+  }
+})
+
+it('stops a bare magnet on verified private metadata and never repeats that lookup on resume',async()=>{
+  const {native,files}=simulator(false,privateInfo)
+  let saved
+  const storage={getItem:()=>saved,setItem:(_,s)=>{saved=s}}
+  const bridge=vi.fn((action,a)=>a.op==='dht'?response(a,values):native(action,a))
+  const command=createDownloads(bridge,storage)
+  await command({action:'add',magnet:'magnet:?xt=urn:btih:'+bytesToHex(sha1(privateInfo))})
+  await vi.waitFor(async()=>expect((await command({action:'list'}))[0]).toMatchObject({state:'error',detail:expect.stringContaining('私有')}))
+  expect(files.has('data')).toBe(false)
+  expect(bridge.mock.calls.filter(([,a])=>a.op==='connect')).toHaveLength(1)
+  bridge.mockClear()
+  const again=createDownloads(bridge,storage)
+  await again({action:'resume',id:1})
+  await vi.waitFor(async()=>expect((await again({action:'list'}))[0].state).toBe('error'))
+  expect(bridge.mock.calls.some(([action])=>action==='torrent')).toBe(false)
 })
 
 it.each([seed,magnet].map(input=>({input})))('accepts fragmented handshakes, verifies metadata and saves only completed pieces',async({input})=>{

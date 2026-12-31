@@ -22,7 +22,15 @@ function mimeType(name: string): string {
     case 'mov': return 'video/quicktime';
     case 'ogv': return 'video/ogg';
     case 'mkv': return 'video/x-matroska';
-    case '3gp': return 'video/3gpp';
+    case '3gp':
+    case '3gpp': return 'video/3gpp';
+    case 'avi': return 'video/x-msvideo';
+    case 'mpg':
+    case 'mpeg': return 'video/mpeg';
+    case 'ts':
+    case 'm2ts': return 'video/mp2t';
+    case 'flv': return 'video/x-flv';
+    case 'wmv': return 'video/x-ms-wmv';
     case 'mp3': return 'audio/mpeg';
     case 'm4a': return 'audio/mp4';
     case 'aac': return 'audio/aac';
@@ -75,6 +83,8 @@ function parseRange(value: string, size: number): Span | null {
 function reply(out: WebResourceResponse, code: number, mime: string, size: number,
   data: ArrayBuffer = new ArrayBuffer(0), start: number = 0): void {
   const headers: Header[] = [
+    { headerKey: 'Access-Control-Allow-Origin', headerValue: '*' },
+    { headerKey: 'Access-Control-Expose-Headers', headerValue: 'Content-Range, Content-Length' },
     { headerKey: 'Accept-Ranges', headerValue: 'bytes' },
     { headerKey: 'Cache-Control', headerValue: 'no-store' },
     { headerKey: 'Content-Length', headerValue: String(code === 200 ? size : data.byteLength) }
@@ -93,7 +103,10 @@ function reply(out: WebResourceResponse, code: number, mime: string, size: numbe
 }
 
 // A player owns one native session. The local page only sees the opaque ticket.
+type LocalRead = (ticket: string, offset: number) => Promise<ArrayBuffer>;
+
 class Playback {
+  private localRead?: LocalRead;
   ticket: string = ORIGIN + util.generateRandomUUID();
   url: string;
   size: number;
@@ -108,7 +121,8 @@ class Playback {
   private waiting: (() => void)[] = [];
   private active: number = 0;
 
-  constructor(url: string, size: number, mime: string) {
+  constructor(url: string, size: number, mime: string, localRead?: LocalRead) {
+    this.localRead = localRead;
     this.url = url;
     this.size = size;
     this.mime = mime;
@@ -136,6 +150,11 @@ class Playback {
     this.active++;
     try {
       const end = start + Math.min(BLOCK, this.size - start) - 1;
+      if (this.localRead) {
+        const bytes = await this.localRead(this.ticket, start);
+        if (this.closed || bytes.byteLength !== end - start + 1) throw new Error('incomplete video block');
+        return bytes;
+      }
       const range = start + '-' + end;
       const headers: rcp.RequestHeaders = {
         'user-agent': 'pan.baidu.com', 'accept-encoding': 'identity', 'range': 'bytes=' + range
@@ -248,6 +267,16 @@ export class MediaRanges {
     const mime = mimeType(name);
     if (!mime || !Number.isSafeInteger(size) || size < 1 || !BAIDU.test(url)) return '';
     const item = new Playback(url, size, mime);
+    this.current = item;
+    item.timer = setTimeout(() => this.close(item.ticket), IDLE);
+    return item.ticket;
+  }
+
+  openLibrary(size: number, name: string, read: LocalRead): string {
+    this.clear();
+    const mime = mimeType(name);
+    if (!mime.startsWith('video/') || !Number.isSafeInteger(size) || size < 1) return '';
+    const item = new Playback('', size, mime, read);
     this.current = item;
     item.timer = setTimeout(() => this.close(item.ticket), IDLE);
     return item.ticket;

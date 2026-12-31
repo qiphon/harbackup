@@ -147,9 +147,9 @@ it('uses a single stream without a checksum even for large files',async()=>{
 })
 
 it('preserves explicit directory errors on XPan 4xx responses without treating HTTP status alone as absence',async()=>{
-  const file=readFileSync(pages+'Index.ets','utf8')
-  const code=file.slice(file.indexOf('  private async request('),file.indexOf('  private async perform('))
-  const output=ts.transpileModule('class Bridge {'+code+'}\nnew Bridge()',{
+  const file=readFileSync(pages+'BackupTransport.ets','utf8')
+  const code=file.slice(file.indexOf('  async request('),file.lastIndexOf('}'))
+  const output=ts.transpileModule('class Bridge { active(){return true} '+code+'}\nnew Bridge()',{
     compilerOptions:{target:ts.ScriptTarget.ES2022}
   }).outputText
   const request=vi.fn()

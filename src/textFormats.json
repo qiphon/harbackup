@@ -1,0 +1,10 @@
+{
+  "names": ["dockerfile", "makefile", "jenkinsfile", "procfile", "gemfile", "rakefile", "license", "readme", "changelog", "cmakelists.txt", ".gitignore", ".gitattributes", ".dockerignore", ".editorconfig", ".env", ".npmrc", ".bashrc", ".zshrc"],
+  "extensions": [
+    "txt", "text", "md", "mdx", "markdown", "rst", "log", "csv", "tsv", "srt", "vtt", "ass", "sql",
+    "json", "jsonl", "ndjson", "jsonc", "json5", "xml", "yaml", "yml", "toml", "ini", "conf", "config", "env", "cfg", "properties", "lock", "gradle",
+    "html", "htm", "css", "scss", "sass", "less", "svg", "vue", "svelte", "js", "mjs", "cjs", "jsx", "ts", "mts", "cts", "tsx",
+    "py", "pyw", "java", "kt", "kts", "swift", "m", "mm", "go", "rs", "c", "cc", "cpp", "cxx", "h", "hh", "hpp", "cs", "fs", "dart",
+    "lua", "rb", "php", "pl", "scala", "r", "sh", "bash", "zsh", "fish", "bat", "cmd", "ps1", "psm1", "cmake", "diff", "patch", "proto", "graphql"
+  ]
+}

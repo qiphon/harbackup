@@ -82,3 +82,44 @@ it('does not revoke or restore credentials when an old refresh finishes after lo
   expect(await snapshot).toMatchObject({status:'idle',saved_app_key:null,error:null})
   expect(account()).toEqual({})
 })
+
+it('adopts a fresh rotation made by the scheduler instead of revoking an expired UI session',async()=>{
+  const {invoke,account,native}=client()
+  native.mockResolvedValueOnce(JSON.stringify(account())).mockImplementationOnce(async()=>{
+    Object.assign(account(),{expires:Date.now()+3600000,access_token:'new',refresh_token:'other'})
+    return '{"error":"invalid_grant"}'
+  })
+  expect(await invoke('baidu_auth_status')).toMatchObject({status:'connected',error:null})
+  await invoke('drive_list',{directory:'/'})
+  expect(native.mock.calls.some(([op,a])=>op==='credentials'&&a.text)).toBe(false)
+})
+
+it.each(['invalid_grant','success'])('never replaces a logged out user from a delayed worker refresh (%s)',async outcome=>{
+  const original={access_token:'prior',refresh_token:'expired',expires:1}
+  let stored=JSON.stringify(original)
+  const native=vi.fn(async (op,a)=>{
+    if(op==='credentials'){
+      if(a.text===undefined) return stored
+      if(a.expected!==stored) return false
+      stored=a.text
+      return true
+    }
+    if(op==='request'){
+      stored='{}'
+      return JSON.stringify(outcome==='success'?{access_token:'stale',expires_in:600}:{error:outcome})
+    }
+  })
+  const work=createCommands(native,{getItem:()=>null},true)
+  expect((await work('baidu_auth_status')).error).toBeTruthy()
+  expect(stored).toBe('{}')
+  expect(native.mock.calls.some(([op])=>op==='forgetLibrary'||op==='scheduleWork')).toBe(false)
+})
+
+it('leaves even invalid background grants for the user to resolve in the application',async()=>{
+  const {native,account}=client()
+  native.mockResolvedValueOnce(JSON.stringify(account())).mockResolvedValueOnce('{"error":"invalid_grant"}')
+  const work=createCommands(native,{getItem:()=>null},true)
+  expect((await work('baidu_auth_status')).error).toBeTruthy()
+  expect(account().refresh_token).toBe('refresh')
+  expect(native.mock.calls.some(([op,a])=>op==='credentials'&&a.text)).toBe(false)
+})

@@ -25,6 +25,10 @@ function stepFor(command: string, input?: InvokeArgs): Step | undefined {
     case "mouse_allow": return args.typing ? "typing" : "receive";
     case "mouse_send": return args.packet === null ? "handshake" : "send";
     case "mouse_lease": case "clip_lease": return args.stop ? "close" : "status";
+    case "drive_manage":
+      step = fields(args.request).action;
+      if (step === "move") return "driveMove";
+      break;
     case "cloud_targets": step = fields(args.request).action; break;
     case "mouse_position": step = args.mode === "capture" ? "backgroundInput" : args.mode === "release" ? "releaseInput" : args.mode; break;
     case "media_backup": step = args.mode ?? "status"; break;

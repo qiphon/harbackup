@@ -4,7 +4,7 @@ import { expect, it, vi } from 'vitest'
 import ts from 'typescript'
 
 // Exercise the actual ArkTS download state machine with a simulated ArkWeb delegate.
-function start(existing=[]) {
+function start(existing=[],folder) {
   const path='harmony/entry/src/main/ets/pages/Downloads.ets'
   const {outputText}=ts.transpileModule(readFileSync(path,'utf8'),{
     compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.CommonJS}
@@ -15,7 +15,9 @@ function start(existing=[]) {
     OpenMode:{WRITE_ONLY:1,TRUNC:2}}
   const resumeDownload=vi.fn()
   let serial=0
+  const toast=vi.fn()
   const modules={
+    '@kit.ArkUI':{promptAction:{showToast:toast}},
     '@kit.ArkTS':{util:{generateRandomUUID:()=> serial++ ? 'temp'+serial : 'temp'}},
     '@kit.ArkWeb':{webview:{
       WebDownloadDelegate:class {
@@ -31,12 +33,12 @@ function start(existing=[]) {
     }}
   }
   runInNewContext(outputText,{Date,exports,require:name=>modules[name]})
-  const jobs=new exports.Downloads({cacheDir:'/cache'})
+  const jobs=new exports.Downloads({cacheDir:'/cache'},folder)
   const item={getGuid:()=> 'one',getSuggestedFileName:()=> 'a/b.png',getReceivedBytes:()=>5,
     getTotalBytes:()=>10,getLastErrorCode:()=>42,start:vi.fn(),cancel:vi.fn(),
     getUrl:()=> 'https://example.org/?private'}
   callbacks.start(item)
-  return {jobs,item,callbacks,save,fs,resumeDownload}
+  return {jobs,item,callbacks,save,fs,resumeDownload,toast}
 }
 
 it('tracks download progress without exposing source URLs, cancels and resumes by ID',()=>{
@@ -133,4 +135,79 @@ it('shows the active download on the floating menu without inventing a percentag
   callbacks.finish(item)
   expect(jobs.activity().badge).toBe('保存')
   await vi.waitFor(()=>expect(jobs.activity()).toEqual({badge:'',detail:''}))
+})
+
+it('toasts only once per start or network retry, never for updates or a save retry',async()=>{
+  const {jobs,item,callbacks,save,toast}=start()
+  callbacks.start(item)
+  callbacks.update(item)
+  expect(toast).toHaveBeenCalledExactlyOnceWith({message:'下载中',duration:2000})
+  callbacks.fail(item)
+  jobs.retry('one')
+  save.mockResolvedValueOnce([])
+  callbacks.finish(item)
+  await vi.waitFor(()=>expect(jobs.list()[0].status).toBe('cancelled'))
+  jobs.retry('one')
+  await vi.waitFor(()=>expect(jobs.list()[0].status).toBe('saved'))
+  expect(toast).toHaveBeenCalledTimes(2)
+})
+
+it.each([true,false])('uses a granted directory when available (%s), otherwise keeps the save dialog', async available=>{
+  const destination={save:vi.fn(async()=>{
+    if (!available) throw Error('revoked')
+    return 'a_b (1).png'
+  })}
+  const {jobs,item,callbacks,save}=start([],destination)
+  callbacks.finish(item)
+  await vi.waitFor(()=>expect(jobs.list()[0].status).toBe('saved'))
+  expect(save).toHaveBeenCalledTimes(available?0:1)
+  expect(jobs.list()[0].name).toBe(available?'a_b (1).png':'a_b.png')
+})
+
+function downloadFolder(){
+  const exports={}, settings=new Map()
+  const select=vi.fn(async()=>[]), save=vi.fn(async()=>['file:///downloads'])
+  const fs={OpenMode:{},open:vi.fn(async()=>({fd:9})),close:vi.fn(),copyFile:vi.fn(),moveFile:vi.fn(),unlink:vi.fn(async()=>{})}
+  const modules={
+    '@kit.ArkTS':{util:{generateRandomUUID:()=> 'tmp'}},
+    '@kit.ArkData':{preferences:{getPreferencesSync:()=>({
+      getSync:(key,def)=>settings.get(key)??def,putSync:(k,v)=>settings.set(k,v),
+      deleteSync:k=>settings.delete(k),flush:vi.fn()
+    })}},
+    '@kit.CoreFileKit':{fileIo:fs,fileUri:{FileUri:class{constructor(uri){this.path=new URL(uri).pathname}}},
+      picker:{DocumentSelectOptions:class{},DocumentSaveOptions:class{},DocumentPickerMode:{DOWNLOAD:1},
+        DocumentViewPicker:class{select=select;save=save}}}
+  }
+  const {outputText}=ts.transpileModule(readFileSync('harmony/entry/src/main/ets/pages/DownloadFolder.ets','utf8'),{
+    compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.CommonJS}
+  })
+  runInNewContext(outputText,{exports,require:name=>modules[name]})
+  return {folder:new exports.DownloadFolder({}),select,save,fs}
+}
+
+it('requires picker consent, publishes without clobbering an existing file, and supports disabling automatic saves',async()=>{
+  const {folder,select,save,fs}=downloadFolder()
+  expect(await folder.save('/file','x')).toBe('')
+  expect(fs.open).not.toHaveBeenCalled()
+  expect(await folder.configure('choose')).toBe(true)
+  expect(save).toHaveBeenCalledWith({pickerMode:1})
+  await folder.open()
+  expect(select).toHaveBeenCalledWith({defaultFilePathUri:'file:///downloads',maxSelectNumber:1})
+  fs.moveFile.mockRejectedValueOnce({code:13900015})
+  expect(await folder.save('/file','../%2f你好.mp4')).toBe('__2f你好 (1).mp4')
+  expect(fs.moveFile).toHaveBeenLastCalledWith('/downloads/.tmp.part','/downloads/__2f你好 (1).mp4',1)
+  expect(fs.unlink).not.toHaveBeenCalled()
+  expect(await folder.configure('clear')).toBe(false)
+  expect(await folder.save('/file','x')).toBe('')
+  expect(fs.open).toHaveBeenCalledOnce()
+})
+
+it('removes unpublished partial copies on a failed write',async()=>{
+  const {folder,fs}=downloadFolder()
+  await folder.configure('choose')
+  fs.copyFile.mockRejectedValueOnce(Error('full'))
+  await expect(folder.save('/file','doc.pdf')).rejects.toThrow()
+  expect(fs.moveFile).not.toHaveBeenCalled()
+  expect(fs.close).toHaveBeenCalledOnce()
+  expect(fs.unlink).toHaveBeenCalledWith('/downloads/.tmp.part')
 })

@@ -1,6 +1,7 @@
 import { validName } from './lan-pair.mjs'
 // Shared on-disk contract with ProfileFile.kt and src-tauri/src/baidu_auth.rs.
 const bookmarkKey='browser.bookmarks'
+const modes={images:'所有图片',videos:'所有视频',both:'所有图片和视频'}
 const validText=v=>typeof v==='string' && v.trim() && !/[\x00-\x1f\x7f]/.test(v)
 export function bookmarks(items) {
   if (!Array.isArray(items)) throw '书签格式无效'
@@ -34,7 +35,14 @@ export function portableProfile(account,settings,storage,name) {
       expires_in:Math.max(0,expires_at-Math.floor(Date.now()/1000))}:null,
     expires_at
   }
-  return {version:2,folder,record,settings:{lan:name,mode:'off',scopes,bookmarks:current(storage)}}
+  let mode='off'
+  // Only export the selected scope. A grant from one installation must never
+  // authorize reading another phone's gallery.
+  try {
+    const saved=JSON.parse(storage.getItem('backup.schedule.v1') || 'null')
+    if(saved?.libraryId && Object.prototype.hasOwnProperty.call(modes,saved.mode)) mode=saved.mode
+  } catch { /* A broken schedule cannot prevent exporting the credentials. */ }
+  return {version:2,folder,record,settings:{lan:name,mode,scopes,bookmarks:current(storage)}}
 }
 export function readProfile(data,portable,storage) {
   const settings=portable?data.settings:undefined
@@ -67,7 +75,7 @@ export function readProfile(data,portable,storage) {
       if(!merged.has(entry.url)) merged.set(entry.url,entry)
     }
   }
-  return {folder,login,scopes,name,bookmarkCount:settings?.bookmarks?.length??0,apply() {
+  return {folder,login,scopes,name,mode:settings?.mode??'off',bookmarkCount:settings?.bookmarks?.length??0,apply() {
     if(name) storage.setItem('lan.name',name)
     if(merged.size) {
       storage.setItem(bookmarkKey,JSON.stringify([...merged.values()]))
@@ -84,6 +92,7 @@ export function restorePrompt(data) {
     data.name && '局域网名称为「'+data.name+'」。',
     data.scopes && '手动备份范围为'+(data.scopes.map(key=>labels[key]).join('、')||'空')+'。',
     data.bookmarkCount>0 && '将按网址合并 '+data.bookmarkCount+' 条书签，保留本机已有条目。',
-    '自动备份将暂停，请重新选择文件夹和相册。'
+    modes[data.mode] && '相册备份范围为'+modes[data.mode]+'，需在自动备份中确认并授权后才会开始。',
+    '自动备份将暂停，请重新选择文件夹和相册项目。'
   ].filter(Boolean).join('\n')
 }
