@@ -5,6 +5,8 @@ description: 在 qiphon/harbackup 最新 release 分支开发，完成代码、�
 
 # HarBackup 自动提交、推送与构建检查
 
+本流程由主 Agent 统一执行。参与[多 Agent 协作](../autobackup-multi-agent/SKILL.md)的子 Agent 仅向主 Agent 汇报结果，不执行分支同步、提交、推送或 CI 调度。
+
 ## 选择开发分支
 
 1. 用户明确指定分支或交付方式时遵从本次指示。否则先运行 `git status --short --branch`，确认 `git remote get-url origin` 和推送地址对应 `qiphon/harbackup`。保护已有改动，必要时用独立工作树。

@@ -6,9 +6,17 @@
 
 开始开发前按[选择开发分支](.agents/skills/autobackup-ci-check/SKILL.md#选择开发分支)核实远端，在版本号最高的 `release-X.Y.Z` 上同步、开发、提交和推送。首次迁移使用 `release-1.0.1`。云环境检出的 `work` 和旧 `main` 不能代替开发分支。
 
+## 多 Agent 协作
+
+小型、独立的改动由主 Agent 直接完成。大型需求、复杂缺陷、跨模块功能同步和代码审查默认按 [多 Agent 协作流程](.agents/skills/autobackup-multi-agent/SKILL.md) 分工。并发能力不足时分批或串行执行。
+
+多 Agent 开发时，主 Agent 先同步开发分支，划分互不重叠的修改范围，并行处理可独立完成的工作，再安排未参与实现的 Agent 只读审查。纯审查任务保持当前分支、工作区和审查目标不变。
+
+子 Agent 只在分配范围内工作，向主 Agent 交回改动和验证结果。禁止子 Agent 切换分支、暂存、提交、推送或调度 CI 检查。主 Agent 统一整合、验证和交付。
+
 ## 完成任务后自动推送
 
-凡是修改本仓库代码、测试、配置、文档或 Skill 的任务，完成并验证后都要执行[自动提交、推送与构建检查](.agents/skills/autobackup-ci-check/SKILL.md)。默认自动提交并推送本次改动到选定的远端 release 分支，无需再次确认。用户另有分支或交付要求时，以当次指示为准。推送后核对远端提交，检查本仓库 `harmony.yml` 对应提交的测试和打包结果。
+凡是修改本仓库代码、测试、配置、文档或 Skill 的任务，完成并验证后都由主 Agent 执行[自动提交、推送与构建检查](.agents/skills/autobackup-ci-check/SKILL.md)。默认自动提交并推送本次改动到选定的远端 release 分支，无需再次确认。用户另有分支或交付要求时，以当次指示为准。推送后核对远端提交，检查本仓库 `harmony.yml` 对应提交的测试和打包结果。
 
 ## 界面开发
 
